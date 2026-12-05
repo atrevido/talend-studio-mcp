@@ -1,0 +1,16 @@
+{
+  "name": "talend-mcp",
+  "version": "0.5.2",
+  "private": true,
+  "type": "module",
+  "description": "Local stdio MCP server for Talend Studio 8 artifacts",
+  "bin": {
+    "talend-mcp": "bin/talend-mcp.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node test/smoke.mjs"
+  }
+}
