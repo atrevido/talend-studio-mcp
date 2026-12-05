@@ -55,7 +55,7 @@ Then register the MCP server in the client's config (see README) and call `gui_p
 
 ## Protocol basics
 
-The bridge speaks newline-delimited JSON on loopback: one command per line, one JSON reply. Useful commands: `ping`, `state`, `pressLogin`, `login`, `projects`, `items`, `dump <label>`, `open <label>`, `close <label>`, `apply <json>`, `build <json>`, `extract <json>`. The MCP server wraps the same operations as `gui_*` tools; prefer the tools.
+The bridge speaks newline-delimited JSON on loopback: one command per line, one JSON reply. Useful commands: `ping`, `state`, `pressLogin`, `login`, `projects`, `items`, `dump <label>`, `open <label>`, `close <label>`, `apply <json>`, `build <json>`, `extractSource <json>`, `rebindJoblet <json>`. The MCP server wraps the same operations as `gui_*` tools; prefer the tools.
 
 ## Guardrails (non-negotiable)
 

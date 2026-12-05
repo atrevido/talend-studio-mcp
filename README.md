@@ -170,7 +170,7 @@ Register it with any MCP client:
 ## Development
 
 ```sh
-cd talend-mcp && npm test           # smoke + port-contract tests, no Studio needed
+cd talend-mcp && npm test           # smoke + port-contract tests; workspace fixtures are skipped when absent
 cd talend-studio-bridge && ./build.sh
 ```
 
