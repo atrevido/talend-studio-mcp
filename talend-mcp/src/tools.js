@@ -10,6 +10,8 @@ import {
   engineProjects, engineItems, engineBuild, engineExport, engineRun,
 } from './engine.js';
 import { guiRequest } from './gui.js';
+import { createJobSchema, createJob } from './gui-create-job.js';
+import { editJobGraphSchema, editJobGraph } from './gui-edit-job-graph.js';
 
 function text(value) {
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2);
@@ -125,7 +127,7 @@ function routineWrite(config, args) {
 }
 
 function summarizeItem(config, args) {
-  const item = readItem(config, args.item);
+  const item = readItem(config, args.item, PUBLIC_GRAPH);
   const counts = {};
   for (const node of item.nodes) counts[node.component] = (counts[node.component] ?? 0) + 1;
   return {
@@ -140,12 +142,15 @@ function summarizeItem(config, args) {
 const SECRET = /pass(word)?|secret|token|keytab|credential|private.?key/i;
 const ITEM_REF = /^[A-Za-z0-9_.-]+$/;
 
-function maskParameters(parameters) {
-  for (const name of Object.keys(parameters)) {
-    if (SECRET.test(name)) parameters[name] = parameters[name] === '' ? '' : '***';
-  }
-  return parameters;
+function isSensitiveParameter(name, field) {
+  return SECRET.test(name) || /password/i.test(field);
 }
+
+function publicParameterValue(value, name, field) {
+  return value && isSensitiveParameter(name, field) ? '***' : value;
+}
+
+const PUBLIC_GRAPH = { parameterValue: publicParameterValue };
 
 async function withWorkbenchRetry(send) {
   for (let attempt = 0; attempt < 30; attempt++) {
@@ -168,7 +173,7 @@ async function modelXml(config, args) {
   if (!ITEM_REF.test(ref)) throw new Error(`unsafe item reference: ${ref}`);
   const response = await withWorkbenchRetry(() => guiRequest(config, `dump ${ref}`, 120_000));
   if (!response.ok) throw new Error(response.error ?? 'dump failed');
-  return { source, xml: response.xml, id: response.id, label: response.label, version: response.version };
+  return { source, xml: response.xml, id: response.id, label: response.label, version: response.version, revision: response.revision };
 }
 
 function contextGroups(graph) {
@@ -176,12 +181,13 @@ function contextGroups(graph) {
     name: context.name,
     parameters: Object.entries(context.parameters).map(([name, value]) => {
       const detail = context.details?.[name] ?? {};
+      const type = String(detail.type ?? '');
       const repositoryId = String(detail.repositoryContextId ?? '');
       return {
         name,
-        type: String(detail.type ?? ''),
+        type,
         source: repositoryId && repositoryId !== 'built-in' ? 'repository' : 'built-in',
-        value: SECRET.test(name) ? undefined : value,
+        value: isSensitiveParameter(name, type) ? undefined : value,
         valueSet: value !== '',
       };
     }),
@@ -654,7 +660,7 @@ export const tools = [
       properties: {
         query: { type: 'string', description: 'Case-insensitive substring over id, label, display name and repository path' },
         type: { type: 'string', description: 'Exact item type, e.g. Job, Spark Job, Joblet, Route, Routine, Repository Context, Test Case' },
-        path: { type: 'string', description: 'Repository path prefix, e.g. process/Bronze' },
+        path: { type: 'string', description: 'Repository path prefix, e.g. process/Examples' },
         project: { type: 'string' },
         limit: { type: 'number', default: 50 },
       },
@@ -672,7 +678,7 @@ export const tools = [
     description: 'Return the graph of a Job, Route or Joblet: nodes with parameters, connections and local contexts.',
     inputSchema: COMMON_ITEM,
     handler: (config, args) => {
-      const item = readItem(config, args.item);
+      const item = readItem(config, args.item, PUBLIC_GRAPH);
       return {
         id: item.id,
         type: item.type,
@@ -689,7 +695,7 @@ export const tools = [
       type: 'object',
       properties: {
         project: { type: 'string' },
-        name: { type: 'string', description: 'Context item name, e.g. ImpalaConnectionDefault' },
+        name: { type: 'string', description: 'Context item name, e.g. ExampleContext' },
       },
     },
     handler: (config, args) => listContexts(config, args),
@@ -783,7 +789,7 @@ export const tools = [
     inputSchema: {
       type: 'object',
       properties: {
-        item: { type: 'string', description: 'Item label or id, e.g. J_SILVER1_PROCESS or _ya2egMy9EfGVo-3PR3YX_w' },
+        item: { type: 'string', description: 'Item label or id, e.g. J_Example' },
       },
       required: ['item'],
     },
@@ -817,8 +823,7 @@ export const tools = [
     },
     handler: async (config, args) => {
       const model = await modelXml(config, args);
-      const graph = parseGraph(model.xml);
-      for (const node of graph.nodes) maskParameters(node.parameters);
+      const graph = parseGraph(model.xml, PUBLIC_GRAPH);
       const detail = args.detail === 'full' ? 'full' : 'summary';
       let nodes = graph.nodes;
       let connections = graph.connections;
@@ -834,18 +839,21 @@ export const tools = [
         id: model.id,
         label: model.label,
         version: model.version,
+        revision: model.revision ?? null,
         detail,
         nodes: nodes.map((node) => (detail === 'full' ? node : {
           id: node.id,
           component: node.component,
           label: node.label,
+          posX: node.posX,
+          posY: node.posY,
           ports: node.metadata.map((table) => ({
             connector: table.connector,
             name: table.name,
             columns: table.columns.length,
           })),
         })),
-        connections,
+        connections: connections.map((edge) => ({ ...edge, uniqueName: edge.parameters.UNIQUE_NAME ?? null })),
         contexts: graph.contexts.map((context) => ({
           name: context.name,
           parameters: Object.keys(context.parameters).length,
@@ -902,17 +910,15 @@ export const tools = [
         source: model.source,
         id: model.id,
         nodes: selected.map((node) => ({
-          id: node.id,
+          id: publicParameterValue(node.id, 'UNIQUE_NAME', node.parameterFields.UNIQUE_NAME),
           component: node.component,
-          label: node.label,
+          label: publicParameterValue(node.label, 'LABEL', node.parameterFields.LABEL),
           parameters: Object.entries(node.parameters)
             .filter(([name]) => !/^(UNIQUE_NAME|COMPONENT_NAME|VERSION|FAMILY|HELP|CONNECTION_FORMAT|START|STARTABLE|END_OF_FLOW|SUBTREE_START)$/.test(name))
-            .map(([name, value]) => ({
-              name,
-              field: node.parameterFields[name] ?? '',
-              value: SECRET.test(name) ? (value === '' ? '' : '***') : value,
-              isContext: /^context\./.test(value),
-            })),
+            .map(([name, value]) => {
+              const field = node.parameterFields[name] ?? '';
+              return { name, field, value: publicParameterValue(value, name, field), isContext: /^context\./.test(value) };
+            }),
         })),
       };
     },
@@ -1214,6 +1220,10 @@ export const tools = [
       required: ['items'],
     },
     handler: (config, args) => {
+      if (Array.isArray(args.items) && args.items.some((entry) => Array.isArray(entry?.ops)
+        && entry.ops.some((op) => op?.kind === 'param' && op.name === 'UNIQUE_NAME'))) {
+        return { ok: false, applied: false, error: 'use gui_edit_job_graph to rename a component safely' };
+      }
       const plan = { dryRun: args.dryRun !== false, confirm: args.confirm === true, items: args.items ?? [] };
       return withWorkbenchRetry(() => guiRequest(config, `apply ${JSON.stringify(plan)}`, 300_000));
     },
@@ -1240,12 +1250,25 @@ export const tools = [
     },
   },
   {
+    name: 'gui_create_job',
+    description: 'Preview or create a new root Job (0.1) in the current Studio project. Nodes and links are ordered: Standard tFixedFlowInput → tLogRow or local Spark Batch tFixedFlowInput → tSqlRow → tLogRow, with native FLOW edges only. Dry run by default; dryRun:false + confirm:true saves a new item, verifies the live Studio model (not an independent reload of persisted files), and builds it at the verified revision without running it. Does not overwrite or roll back.',
+    inputSchema: createJobSchema,
+    handler: (config, args) => createJob(config, args, toolMap.get('gui_build').handler),
+  },
+  {
+    name: 'gui_edit_job_graph',
+    description: 'Preview or apply a batch to one existing Standard or Spark Batch Job: rename a FLOW, change a visible node label, safely rename a technical node ID, or move nodes to absolute grid cells. Requires closed editor, original identifiers and a matching revision on apply. Readback verifies the live Studio model, not an independent reload of persisted files. Refuses unsupported or ambiguous references; does not build or run.',
+    inputSchema: editJobGraphSchema,
+    handler: editJobGraph,
+  },
+  {
     name: 'gui_build',
     description: 'Build a job in the running Studio: generate sources, POMs and the package without executing the job. Uses the live (possibly unsaved) model.',
     inputSchema: {
       type: 'object',
       properties: {
-        item: { type: 'string', description: 'Item label or id, e.g. J_META_CheckConnections' },
+        item: { type: 'string', description: 'Item label or id, e.g. J_Example' },
+        project: { type: 'string', description: 'Pin the current Studio project; requires an exact item ID and expectedRevision' },
         context: { type: 'string', description: 'Context name; omit for the designer default' },
         source: { type: 'string', enum: ['editor', 'saved'], default: 'editor', description: 'saved refuses when the editor holds unsaved changes' },
         expectedRevision: { type: 'string', description: 'Refuse when the item model changed since this revision' },
@@ -1261,6 +1284,14 @@ export const tools = [
     handler: async (config, args) => {
       const item = String(args.item ?? '').trim();
       if (!/^[A-Za-z0-9_.-]+$/.test(item)) throw new Error(`unsafe item reference: ${item}`);
+      let projectToken = '';
+      if (args.project !== undefined) {
+        if (typeof args.project !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{0,62}$/.test(args.project)
+          || !/^[A-Za-z0-9_-]{1,128}$/.test(item) || !args.expectedRevision) {
+          throw new Error('project-pinned builds need a safe project, exact item ID and expectedRevision');
+        }
+        projectToken = ` project=${args.project}`;
+      }
       const context = args.context ? String(args.context).trim() : '';
       if (context && !/^[A-Za-z0-9_.-]+$/.test(context)) throw new Error(`unsafe context: ${context}`);
       const timeoutMs = Math.min(Number(args.timeoutSec ?? 900), 3600) * 1000;
@@ -1293,7 +1324,8 @@ export const tools = [
       }
       const revision = args.expectedRevision ? ` rev=${String(args.expectedRevision)}` : '';
       const pinToken = pins.length ? ` pins=${pins.map((pin) => `${pin.id}:${pin.revision}`).join(',')}` : '';
-      const line = `build ${item}${context ? ` ${context}` : ''} ${source}${revision}${pinToken}`;
+      const verb = projectToken ? 'projectBuild' : 'build';
+      const line = `${verb} ${item}${context ? ` ${context}` : ''} ${source}${revision}${pinToken}${projectToken}`;
       // Same startup race as gui_open: the project can be logged in before the
       // workbench window exists.
       for (let attempt = 0; attempt < 30; attempt++) {
@@ -2327,7 +2359,7 @@ export const tools = [
         project: { type: 'string' },
         filter: {
           type: 'string',
-          description: 'Item filter: label="Exact", label%"J_META_*" for wildcard (percent is LIKE), path="Bronze/*", type="Job"; combine with and/or/not',
+          description: 'Item filter: label="Exact", label%"J_Example*" for wildcard (percent is LIKE), path="Examples/*", type="Job"; combine with and/or/not',
         },
         metadata: { type: 'boolean', description: 'Include item metadata (-m)' },
       },

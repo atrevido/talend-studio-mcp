@@ -61,20 +61,26 @@ export function assertWorkspace(config) {
   if (!fs.existsSync(config.workspace)) throw new Error(`workspace does not exist: ${config.workspace}`);
 }
 
+function studioStatus() {
+  if (process.platform !== 'darwin' && process.platform !== 'linux') return 'unknown';
+  const result = spawnSync('pgrep', ['-f', 'org\\.talend\\.rcp\\.branding|Talend-Studio-(macosx|linux|win)'], { timeout: 5000 });
+  if (result.error || result.signal || result.stderr?.length) return 'unknown';
+  if (result.status === 0) return 'running';
+  return result.status === 1 ? 'closed' : 'unknown';
+}
+
 export function studioRunning() {
-  const patterns = [
-    'org.talend.rcp.branding',
-    'Talend-Studio-macosx',
-    'Talend-Studio-linux',
-    'Talend-Studio-win',
-  ];
-  return patterns.some((pattern) => spawnSync('pgrep', ['-f', pattern], { encoding: 'utf8' }).status === 0);
+  return studioStatus() !== 'closed';
 }
 
 // Studio keeps an in-memory copy of every open item and rewrites it on save,
 // so an external edit made while the GUI runs can be silently reverted.
 export function assertStudioClosed(action) {
-  if (studioRunning()) {
+  const status = studioStatus();
+  if (status === 'unknown') {
+    throw new Error(`refusing to ${action}: cannot determine whether Talend Studio is running; use the Studio bridge instead`);
+  }
+  if (status === 'running') {
     throw new Error(
       `refusing to ${action}: Talend Studio is running. Close it, or use a separate workspace, ` +
       'because the Studio buffer would overwrite the external change on save.',

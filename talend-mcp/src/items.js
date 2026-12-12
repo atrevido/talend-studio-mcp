@@ -75,7 +75,7 @@ function readProperties(file) {
   return { meta, propertiesFile: sibling };
 }
 
-export function parseGraph(text) {
+export function parseGraph(text, { parameterValue = (value) => value } = {}) {
   const nodes = [];
   const connections = [];
   const contexts = [];
@@ -83,11 +83,13 @@ export function parseGraph(text) {
   let currentContext = null;
   let currentTable = null;
   let currentConnection = null;
+  let currentParameter = null;
 
   for (const tag of scan(text)) {
     if (tag.close) {
       if (tag.name === 'node' || tag.name === 'jobletNodes') open.pop();
       if (tag.name === 'connection') currentConnection = null;
+      if (tag.name === 'elementParameter') currentParameter = null;
       if (tag.name === 'metadata') currentTable = null;
       if (tag.name === 'context' || tag.name.endsWith('ContextType')) currentContext = null;
       continue;
@@ -111,15 +113,23 @@ export function parseGraph(text) {
       open.push(node);
       continue;
     }
-    if (tag.name === 'elementParameter' && open.length) {
+    if (tag.name === 'elementParameter' && (open.length || currentConnection)) {
       const name = tag.attrs.name ?? '';
-      const node = open[open.length - 1];
-      node.parameters[name] = tag.attrs.value ?? '';
-      node.parameterFields[name] = tag.attrs.field ?? '';
-      if (!node.parameterValues[name]) node.parameterValues[name] = [];
-      node.parameterValues[name].push(tag.attrs.value ?? '');
-      if (name === 'UNIQUE_NAME') node.id = tag.attrs.value ?? null;
-      if (name === 'LABEL') node.label = tag.attrs.value ?? '';
+      const field = tag.attrs.field ?? '';
+      const value = parameterValue(tag.attrs.value ?? '', name, field);
+      if (!tag.selfClosing) currentParameter = { name, field };
+      if (open.length) {
+        const node = open[open.length - 1];
+        node.parameters[name] = value;
+        node.parameterFields[name] = field;
+        if (!node.parameterValues[name]) node.parameterValues[name] = [];
+        node.parameterValues[name].push(value);
+        if (name === 'UNIQUE_NAME') node.id = tag.attrs.value === undefined ? null : value;
+        if (name === 'LABEL') node.label = value;
+      } else {
+        currentConnection.parameters[name] = value;
+        currentConnection.values.push(value);
+      }
       continue;
     }
     if (tag.name === 'metadata' && open.length) {
@@ -129,24 +139,24 @@ export function parseGraph(text) {
       continue;
     }
     if (tag.name === 'elementValue') {
+      let value = tag.attrs.value ?? '';
+      if (currentParameter) value = parameterValue(value, currentParameter.name, currentParameter.field);
+      value = parameterValue(value, tag.attrs.elementRef ?? '', '');
       if (open.length) {
         const node = open[open.length - 1];
-        node.values.push(tag.attrs.value ?? '');
-        if (tag.attrs.elementRef) node.tableRefs.push({ ref: tag.attrs.elementRef, value: tag.attrs.value ?? '' });
+        node.values.push(value);
+        if (tag.attrs.elementRef) node.tableRefs.push({ ref: tag.attrs.elementRef, value });
       }
-      if (currentConnection) currentConnection.values.push(tag.attrs.value ?? '');
+      if (currentConnection) currentConnection.values.push(value);
       continue;
     }
     if ((tag.name === 'outputTables' || tag.name === 'inputTables' || tag.name === 'mapperTableEntries' || tag.name === 'mapperTable' || tag.name === 'globalMapKeysValues') && open.length) {
       const node = open[open.length - 1];
-      if (tag.attrs.expression) node.values.push(tag.attrs.expression);
-      if (tag.attrs.expressionFilter) node.values.push(tag.attrs.expressionFilter);
-      continue;
-    }
-    if (tag.name === 'elementParameter' && currentConnection) {
-      const name = tag.attrs.name ?? '';
-      currentConnection.parameters[name] = tag.attrs.value ?? '';
-      currentConnection.values.push(tag.attrs.value ?? '');
+      for (const expression of [tag.attrs.expression, tag.attrs.expressionFilter]) {
+        if (expression) node.values.push(currentParameter
+          ? parameterValue(expression, currentParameter.name, currentParameter.field)
+          : expression);
+      }
       continue;
     }
     if (tag.name === 'column' && currentTable) {
@@ -184,9 +194,10 @@ export function parseGraph(text) {
     }
     if (tag.name === 'contextParameter' && currentContext) {
       const name = tag.attrs.name ?? '';
-      currentContext.parameters[name] = tag.attrs.value ?? '';
+      const type = tag.attrs.type ?? '';
+      currentContext.parameters[name] = parameterValue(tag.attrs.value ?? '', name, type);
       currentContext.details[name] = {
-        type: tag.attrs.type ?? '',
+        type,
         repositoryContextId: tag.attrs.repositoryContextId ?? '',
       };
     }
@@ -289,14 +300,14 @@ export function resolveItem(config, ref) {
   throw new Error(`item not found: ${ref}`);
 }
 
-export function readItem(config, ref) {
+export function readItem(config, ref, graphOptions) {
   const file = resolveItem(config, ref);
   const text = fs.readFileSync(file, 'utf8');
   const project = projectFor(config, file);
   const relative = project ? path.relative(project.root, file).split(path.sep).join('/') : path.basename(file);
   const { meta, propertiesFile } = readProperties(file);
   const isXml = isXmlText(text);
-  const graph = isXml ? parseGraph(text) : { nodes: [], connections: [], contexts: [] };
+  const graph = isXml ? parseGraph(text, graphOptions) : { nodes: [], connections: [], contexts: [] };
   const base = path.basename(file, '.item');
   const versionAt = base.lastIndexOf('_');
 

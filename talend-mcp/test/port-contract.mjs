@@ -1,17 +1,16 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net from 'node:net';
-import path from 'node:path';
 import { toolMap } from '../src/tools.js';
 
-const fixture = process.env.TALEND_MCP_SPARK_JOBLET ?? '/tmp/orig_jl_xml.json';
-if (!fs.existsSync(fixture)) {
-  console.error('missing fixture:', fixture);
+const fixture = process.env.TALEND_MCP_SPARK_JOBLET;
+if (!fixture || !fs.existsSync(fixture)) {
+  console.error('Set TALEND_MCP_SPARK_JOBLET to a compatible Spark joblet dump fixture.');
   process.exit(1);
 }
 const model = JSON.parse(fs.readFileSync(fixture, 'utf8'));
-const parentFixture = process.env.TALEND_MCP_PARENT_JOB ?? '/tmp/talend-evidence/t1/sj.json';
-const parentModel = fs.existsSync(parentFixture) ? JSON.parse(fs.readFileSync(parentFixture, 'utf8')) : model;
+const parentFixture = process.env.TALEND_MCP_PARENT_JOB;
+const parentModel = parentFixture && fs.existsSync(parentFixture) ? JSON.parse(fs.readFileSync(parentFixture, 'utf8')) : model;
 const revision = 'a'.repeat(64);
 
 function capture(xml, itemType = 'SparkJobletProcessItemImpl') {
@@ -62,7 +61,7 @@ const columns = [
 
 async function run(xml, args) {
   const stub = await capture(xml);
-  const config = { workspace: 'x', studio: 'x', engineData: null, project: 'CDP', login: null, guiPort: String(stub.port), java: null };
+  const config = { workspace: 'x', studio: 'x', engineData: null, project: 'TEST_PROJECT', login: null, guiPort: String(stub.port), java: null };
   let result;
   try {
     result = await toolMap.get('gui_extract_subgraph').handler(config, {
@@ -200,15 +199,15 @@ const fragments = [
 
 // 7. Standard joblet dry-run parity: no Spark port contract.
 {
-  const standardFixture = process.env.TALEND_MCP_STANDARD_JOBLET ?? '/tmp/std_jl.json';
-  if (fs.existsSync(standardFixture)) {
+  const standardFixture = process.env.TALEND_MCP_STANDARD_JOBLET;
+  if (standardFixture && fs.existsSync(standardFixture)) {
     const standard = JSON.parse(fs.readFileSync(standardFixture, 'utf8'));
     const { parseGraph } = await import('../src/items.js');
     const graph = parseGraph(standard.xml);
     const code = graph.nodes.find((node) => node.parameters?.CODE !== undefined);
     assert.ok(code, 'standard fixture needs a CODE node');
     const stub = await capture(standard.xml, 'JobletProcessItemImpl');
-    const config = { workspace: 'x', studio: 'x', engineData: null, project: 'CDP', login: null, guiPort: String(stub.port), java: null };
+    const config = { workspace: 'x', studio: 'x', engineData: null, project: 'TEST_PROJECT', login: null, guiPort: String(stub.port), java: null };
     const dry = await toolMap.get('gui_extract_subgraph').handler(config, {
       item: 'MCP_JL_STD', nodeIds: [code.id], newName: 'MCP_JL_STD_READER',
       fragments: [{ node: code.id, texts: { source: '//keep', joblet: '//move' } }],
