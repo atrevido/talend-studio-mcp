@@ -32,6 +32,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.function.Consumer;
 
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
@@ -71,8 +74,10 @@ import org.osgi.framework.BundleContext;
 import org.talend.core.model.general.ConnectionBean;
 import org.talend.core.model.general.Project;
 import org.talend.core.model.properties.Item;
+import org.talend.core.model.properties.ItemState;
 import org.talend.core.model.properties.JobletProcessItem;
 import org.talend.core.model.properties.ProcessItem;
+import org.talend.core.model.properties.User;
 import org.talend.core.model.repository.ERepositoryObjectType;
 import org.talend.core.model.repository.IRepositoryEditorInput;
 import org.talend.core.model.repository.IRepositoryViewObject;
@@ -197,8 +202,11 @@ public final class McpActivator implements BundleActivator {
             if (request.startsWith("open")) {
                 return open(request.substring(4).trim());
             }
+            if (request.startsWith("projectBuild ")) {
+                return build(request.substring("projectBuild ".length()), true);
+            }
             if (request.startsWith("build")) {
-                return build(request.substring(5).trim());
+                return build(request.substring(5).trim(), false);
             }
             if (request.startsWith("dump")) {
                 return dump(request.substring(4).trim());
@@ -217,6 +225,12 @@ public final class McpActivator implements BundleActivator {
             }
             if (request.startsWith("createJob ")) {
                 return createJob(request.substring(10).trim());
+            }
+            if (request.startsWith("createJobGraph ")) {
+                return createJobGraph(request.substring("createJobGraph ".length()));
+            }
+            if (request.startsWith("editJobGraph ")) {
+                return editJobGraph(request.substring("editJobGraph ".length()));
             }
             if (request.startsWith("setProcessParam")) {
                 return setProcessParam(request.substring(16).trim());
@@ -642,6 +656,9 @@ public final class McpActivator implements BundleActivator {
                 op.before = parameter.getValue();
             }
             case "param" -> {
+                if ("UNIQUE_NAME".equals(op.name)) {
+                    throw new IllegalArgumentException("use gui_edit_job_graph to rename a component safely");
+                }
                 NodeType node = requireNode(process, op.node);
                 ElementParameterType parameter = requireElementParameter(node, op.name);
                 op.before = parameter.getValue();
@@ -1186,7 +1203,7 @@ public final class McpActivator implements BundleActivator {
         return false;
     }
 
-    private static ElementParameterType param(String name, String field, String value) {
+    static ElementParameterType param(String name, String field, String value) {
         ElementParameterType parameter = TalendFileFactory.eINSTANCE.createElementParameterType();
         parameter.setName(name);
         parameter.setField(field);
@@ -3181,6 +3198,270 @@ public final class McpActivator implements BundleActivator {
     private static final Map<String, Object> BUILD_LOCKS = new java.util.concurrent.ConcurrentHashMap<>();
     private static final Set<String> BUILDING = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
+    static String createJobGraph(String payload) {
+        try {
+            var plan = CreateJobGraph.parse(payload);
+            return withGraphWriteGate(plan.dryRun(), () -> CreateJobGraph.create(plan));
+        } catch (Exception | LinkageError failure) {
+            return "{\"ok\":false,\"applied\":false,\"error\":" + quote(String.valueOf(failure)) + "}";
+        }
+    }
+
+    private static String editJobGraph(String payload) {
+        try {
+            var request = EditJobGraph.parse(payload);
+            return withGraphWriteGate(request.dryRun(), () -> editJobGraph(request));
+        } catch (Exception | LinkageError failure) {
+            return "{\"ok\":false,\"applied\":false,\"error\":" + quote(String.valueOf(failure)) + "}";
+        }
+    }
+
+    private static String withGraphWriteGate(boolean dryRun, Callable<String> run) throws Exception {
+        synchronized (WRITE_LOCK) {
+            if (!dryRun) writeInProgress = true;
+            try {
+                return ui(run);
+            } catch (LinkageError failure) {
+                // An escaping UI/runtime linkage failure does not prove a confirmed write was never reached.
+                return "{\"ok\":false,\"dryRun\":" + dryRun + ",\"applied\":" + (dryRun ? "false" : "\"unknown\"")
+                    + ",\"error\":" + quote(String.valueOf(failure)) + "}";
+            } finally {
+                if (!dryRun) writeInProgress = false;
+            }
+        }
+    }
+
+    private static String editJobGraph(EditJobGraph.Request request) throws Exception {
+        Project project = ProjectManager.getInstance().getCurrentProject();
+        if (project == null || !request.project().equals(project.getTechnicalLabel())) {
+            throw new IllegalStateException("requested project is not current in Studio");
+        }
+        ProxyRepositoryFactory factory = ProxyRepositoryFactory.getInstance();
+        IRepositoryViewObject object = factory.getLastVersion(project, request.id());
+        if (object == null || !request.id().equals(object.getId()) || object.isDeleted()) {
+            throw new IllegalStateException("active Job not found by exact ID in current project");
+        }
+        Item raw = object.getProperty().getItem();
+        var owner = factory.getProject(raw);
+        if (owner == null || !project.getTechnicalLabel().equals(owner.getTechnicalLabel())) {
+            throw new IllegalStateException("Job does not belong to the current project");
+        }
+        if (!(raw instanceof ProcessItem item) || item.getProcess() == null) {
+            throw new IllegalStateException("target is not a Job design");
+        }
+        ProcessType process = item.getProcess();
+        String type = item.eClass().getName();
+        boolean spark = "MapReduceProcessItem".equals(type) && "Spark".equals(process.getFramework())
+            && "Big_Data_Batch".equals(process.getJobType());
+        if (!spark && !("ProcessItem".equals(type) && (process.getFramework() == null || process.getFramework().isEmpty())
+            && (process.getJobType() == null || process.getJobType().isEmpty() || "Standard".equals(process.getJobType())))) {
+            throw new IllegalStateException("only Standard and Spark Batch Jobs can be edited");
+        }
+        if (isOpen(object.getId())) {
+            throw new IllegalStateException("editor is open; close it first");
+        }
+        var status = factory.getStatus(item);
+        if (status == null || (!status.isEditable() && !status.isPotentiallyEditable())) {
+            throw new IllegalStateException("Job is not editable in the repository");
+        }
+        String before = modelRevision(item);
+        if (before == null || (request.expectedRevision() != null && !request.expectedRevision().equals(before))) {
+            throw new IllegalStateException("revision missing or changed; refresh the graph and preview again");
+        }
+        var changes = EditJobGraph.plan(process, request, spark);
+        String identity = ",\"id\":" + quote(object.getId()) + ",\"label\":" + quote(object.getLabel())
+            + ",\"version\":" + quote(object.getVersion()) + ",\"type\":" + quote(item.getClass().getSimpleName());
+        String diffs = ",\"changes\":[" + String.join(",", changes.diffs) + "]";
+        if (request.dryRun()) {
+            return "{\"ok\":true,\"dryRun\":true,\"applied\":false,\"revision\":" + quote(before) + identity + diffs + "}";
+        }
+        String confirmation = ",\"dryRun\":false,\"previousRevision\":" + quote(before) + identity + diffs;
+        if (changes.empty()) {
+            return "{\"ok\":true,\"applied\":false,\"revision\":" + quote(before) + confirmation + "}";
+        }
+        // Never borrow a lock acquired by an editor or another operation, even under the same user.
+        if (!status.isPotentiallyEditable()) {
+            throw new IllegalStateException("cannot acquire an exclusive repository lock for this Job");
+        }
+        String version = object.getVersion();
+        String label = object.getLabel();
+        var repositoryContext = factory.getRepositoryContext();
+        var lockAttempt = GraphLockAttempt.capture(item,
+            repositoryContext == null ? null : repositoryContext.getUser(), System.currentTimeMillis());
+        try {
+            if (!factory.lock(item)) {
+                return "{\"ok\":false,\"applied\":false,\"error\":\"could not acquire the repository lock\"}";
+            }
+        } catch (Exception | LinkageError failure) {
+            boolean cleaned = releasePartialGraphLock(factory, project, request.id(), version, label,
+                lockAttempt, System.currentTimeMillis());
+            return "{\"ok\":false,\"applied\":false,\"lockRelease\":" + quote(cleaned ? "verified" : "unverified") + ",\"error\":"
+                + quote(String.valueOf(failure)) + "}";
+        }
+
+        ProcessItem locked = item;
+        Map<String, byte[]> snapshot = null;
+        EditJobGraph.Changes staged = null;
+        boolean mutationStarted = false;
+        boolean saveAttempted = false;
+        boolean released;
+        String after = null;
+        String failure = null;
+        String rollback = "notNeeded";
+        try {
+            locked = lockedGraphJob(factory, project, request.id(), version, label);
+            if (isOpen(request.id()) || !item.eClass().equals(locked.eClass()) || !before.equals(modelRevision(locked))) {
+                throw new IllegalStateException("Job changed while acquiring the repository lock");
+            }
+            staged = EditJobGraph.plan(locked.getProcess(), request, spark);
+            // Snapshot only after rechecking the live identity/revision under our lock. The
+            // properties snapshot intentionally includes that lock for any on-disk recovery.
+            snapshot = snapshotItem(locked);
+            if (snapshot == null) throw new IllegalStateException("cannot snapshot the locked Job resources");
+
+            mutationStarted = true;
+            staged.apply();
+            if (!staged.matches() || lockedGraphJob(factory, project, request.id(), version, label) != locked) {
+                throw new IllegalStateException("native graph or repository identity changed before save");
+            }
+            saveAttempted = true;
+            factory.save(project, locked, true);
+            String revision = modelRevision(locked);
+            if (revision == null || revision.equals(before) || !staged.matches()) {
+                throw new IllegalStateException("edited Job could not be verified after save");
+            }
+            after = revision;
+        } catch (Exception | LinkageError problem) {
+            failure = String.valueOf(problem);
+            // Before a save attempt, undo only our in-memory changes. Never rewrite the files.
+            if (mutationStarted) {
+                boolean restored = saveAttempted
+                    ? restoreGraphJob(factory, project, locked, request.id(), version, label, snapshot, before)
+                    : revertGraphModel(locked, staged, before);
+                rollback = restored ? "restored" : "unverified";
+            }
+        } finally {
+            released = releaseGraphLock(factory, project, locked, request.id(), version, label);
+        }
+        if (failure != null) {
+            return "{\"ok\":false,\"applied\":" + ("unverified".equals(rollback) ? "\"unknown\"" : "false")
+                + ",\"rollback\":" + quote(rollback) + ",\"lockRelease\":" + quote(released ? "verified" : "unverified")
+                + ",\"error\":" + quote(failure) + confirmation + "}";
+        }
+        if (!released) {
+            return "{\"ok\":false,\"applied\":true,\"revision\":" + quote(after) + confirmation
+                + ",\"error\":\"graph saved but repository lock release could not be verified\"}";
+        }
+        return "{\"ok\":true,\"applied\":true,\"revision\":" + quote(after) + confirmation + "}";
+    }
+
+    private static ProcessItem lockedGraphJob(ProxyRepositoryFactory factory, Project project,
+            String id, String version, String label) throws Exception {
+        ProcessItem item = graphJob(factory, project, id, version, label);
+        if (!"LOCK_BY_USER".equals(factory.getStatus(item).name())) {
+            throw new IllegalStateException("exclusive repository lock could not be verified");
+        }
+        return item;
+    }
+
+    private static ProcessItem graphJob(ProxyRepositoryFactory factory, Project project,
+            String id, String version, String label) throws Exception {
+        if (!project.getTechnicalLabel().equals(currentProject())) {
+            throw new IllegalStateException("edit project changed while holding the repository lock");
+        }
+        IRepositoryViewObject current = factory.getLastVersion(project, id);
+        if (current == null || current.isDeleted() || !id.equals(current.getId())
+            || !version.equals(current.getVersion()) || !label.equals(current.getLabel())
+            || !(current.getProperty().getItem() instanceof ProcessItem item)) {
+            throw new IllegalStateException("Job identity changed while holding the repository lock");
+        }
+        var owner = factory.getProject(item);
+        if (owner == null || !project.getTechnicalLabel().equals(owner.getTechnicalLabel())) {
+            throw new IllegalStateException("Job no longer belongs to the edit project");
+        }
+        return item;
+    }
+
+    private static boolean revertGraphModel(ProcessItem item, EditJobGraph.Changes changes, String before) {
+        try {
+            changes.revert();
+            return before.equals(modelRevision(item));
+        } catch (Exception | LinkageError failure) {
+            return false;
+        }
+    }
+
+    private static boolean restoreGraphJob(ProxyRepositoryFactory factory, Project project, ProcessItem item,
+            String id, String version, String label, Map<String, byte[]> snapshot, String before) {
+        try {
+            if (lockedGraphJob(factory, project, id, version, label) != item
+                || !restoreFiles(snapshot) || !reloadModel(item)) return false;
+            // Reload replaces the EObjects. Verify the re-resolved Job, not the pre-reload instance.
+            return before.equals(modelRevision(lockedGraphJob(factory, project, id, version, label)));
+        } catch (Exception | LinkageError failure) {
+            return false;
+        }
+    }
+
+    // LocalRepositoryFactory can set all three lock fields before its properties save throws.
+    // Only the same live item/state, originally clear and stamped by this user during our call,
+    // is enough to authorize cleanup. A replaced/cached-differently item is not proof of ownership.
+    record GraphLockAttempt(ProcessItem item, ItemState state, User user, long since) {
+        static GraphLockAttempt capture(ProcessItem item, User user, long since) {
+            ItemState state = item.getState();
+            return user != null && clear(state) ? new GraphLockAttempt(item, state, user, since) : null;
+        }
+
+        boolean ownsPartialLock(ProcessItem current, long until) {
+            if (current != item || current.getState() != state || !state.isLocked() || state.getLocker() != user) {
+                return false;
+            }
+            var date = state.getLockDate();
+            return date != null && date.getTime() >= since && date.getTime() <= until;
+        }
+
+        boolean cleared(ProcessItem current) {
+            return current == item && current.getState() == state && clear(state);
+        }
+
+        private static boolean clear(ItemState state) {
+            return state != null && !state.isLocked() && state.getLocker() == null && state.getLockDate() == null;
+        }
+    }
+
+    private static boolean releasePartialGraphLock(ProxyRepositoryFactory factory, Project project,
+            String id, String version, String label, GraphLockAttempt attempt, long until) {
+        if (attempt == null) return false;
+        try {
+            ProcessItem current = graphJob(factory, project, id, version, label);
+            var context = factory.getRepositoryContext();
+            if (context == null || context.getUser() != attempt.user()
+                || !attempt.ownsPartialLock(current, until) || !"LOCK_BY_USER".equals(factory.getStatus(current).name())) {
+                return false;
+            }
+            factory.unlock(current);
+            return attempt.cleared(graphJob(factory, project, id, version, label));
+        } catch (Exception | LinkageError failure) {
+            return false;
+        }
+    }
+
+    private static boolean releaseGraphLock(ProxyRepositoryFactory factory, Project project, ProcessItem item,
+            String id, String version, String label) {
+        try {
+            item = lockedGraphJob(factory, project, id, version, label);
+        } catch (Exception | LinkageError ignored) {
+            // Still attempt native unlock of the object we acquired, but never a replacement item.
+        }
+        try {
+            factory.unlock(item);
+            String status = factory.getStatus(graphJob(factory, project, id, version, label)).name();
+            return "DEFAULT".equals(status) || "EDITABLE".equals(status) || "LOCK_BY_OTHER".equals(status) || "NEW".equals(status);
+        } catch (Exception | LinkageError failure) {
+            return false;
+        }
+    }
+
     private static Object buildLock(String label, String version) {
         return BUILD_LOCKS.computeIfAbsent(label + "_" + version, key -> new Object());
     }
@@ -3567,12 +3848,10 @@ public final class McpActivator implements BundleActivator {
         }
     }
 
-    private static File findPomFor(IRepositoryViewObject object) {
-        Project current = ProjectManager.getInstance().getCurrentProject();
-        if (current == null) {
+    private static File findPomFor(IRepositoryViewObject object, String projectName) {
+        if (projectName == null) {
             return null;
         }
-        String projectName = current.getTechnicalLabel();
         String wanted = (object.getLabel() + "_" + object.getVersion()).toLowerCase(Locale.ROOT);
         for (IProject project : ResourcesPlugin.getWorkspace().getRoot().getProjects()) {
             if (!projectName.equals(project.getName())) {
@@ -3590,6 +3869,25 @@ public final class McpActivator implements BundleActivator {
         return null;
     }
 
+    private static IRepositoryViewObject pinnedBuildTarget(String projectName, String id) throws Exception {
+        Project current = ProjectManager.getInstance().getCurrentProject();
+        if (current == null || !projectName.equals(current.getTechnicalLabel())) {
+            throw new IllegalStateException("build project is no longer current in Studio");
+        }
+        ProxyRepositoryFactory factory = ProxyRepositoryFactory.getInstance();
+        IRepositoryViewObject target = factory.getLastVersion(current, id);
+        if (target == null || !id.equals(target.getId()) || target.isDeleted()
+            || !(target.getProperty().getItem() instanceof ProcessItem processItem)) {
+            throw new IllegalStateException("build Job not found by exact ID in pinned project");
+        }
+        var owner = factory.getProject(processItem);
+        if (owner == null || !projectName.equals(owner.getTechnicalLabel())
+            || !ProjectManager.getInstance().isInCurrentMainProject(processItem)) {
+            throw new IllegalStateException("build Job does not belong to pinned project");
+        }
+        return target;
+    }
+
     private static File findPom(String label, String version) {
         String wanted = (label + "_" + version).toLowerCase(Locale.ROOT);
         for (IProject project : ResourcesPlugin.getWorkspace().getRoot().getProjects()) {
@@ -3605,12 +3903,13 @@ public final class McpActivator implements BundleActivator {
         return null;
     }
 
-    private static String build(String request) throws Exception {
+    private static String build(String request, boolean projectPinned) throws Exception {
         String[] parts = request.split("\\s+");
         String wanted = parts.length > 0 ? parts[0] : "";
         String contextName = null;
         String source = "editor";
         String expectedRevision = null;
+        String expectedProject = null;
         List<String> pins = new ArrayList<>();
         for (int i = 1; i < parts.length; i++) {
             String token = parts[i];
@@ -3619,6 +3918,11 @@ public final class McpActivator implements BundleActivator {
                     return "{\"ok\":false,\"reason\":\"invalid rev= pin\"}";
                 }
                 expectedRevision = token.substring(4);
+            } else if (token.startsWith("project=")) {
+                if (!projectPinned || expectedProject != null || !token.substring(8).matches("[A-Za-z][A-Za-z0-9_]{0,62}")) {
+                    return "{\"ok\":false,\"reason\":\"invalid project= pin\"}";
+                }
+                expectedProject = token.substring(8);
             } else if (token.startsWith("pins=")) {
                 for (String pin : token.substring(5).split(",", -1)) {
                     int colon = pin.indexOf(':');
@@ -3638,7 +3942,12 @@ public final class McpActivator implements BundleActivator {
         if (wanted.isEmpty()) {
             return "{\"ok\":false,\"error\":\"build needs an item label or id\"}";
         }
-        IRepositoryViewObject object = ui(() -> findObject(wanted));
+        if (projectPinned && (expectedProject == null || expectedRevision == null || !wanted.matches("[A-Za-z0-9_-]{1,128}"))) {
+            return "{\"ok\":false,\"reason\":\"project-pinned builds need a project, exact item ID and revision\"}";
+        }
+        final String projectPin = expectedProject;
+        final boolean savedBuild = "saved".equals(source);
+        IRepositoryViewObject object = ui(() -> projectPin == null ? findObject(wanted) : pinnedBuildTarget(projectPin, wanted));
         if ("saved".equals(source) && ui(() -> isDirty(object.getId()))) {
             return "{\"ok\":false,\"error\":\"editor has unsaved changes; save it or use source=editor\"}";
         }
@@ -3658,11 +3967,20 @@ public final class McpActivator implements BundleActivator {
         final String pinnedRevision = expectedRevision;
         final List<String> pinnedItems = pins;
         final String generationContext = contextName;
-        final File stalePom = findPomFor(object);
+        final File stalePom = findPomFor(object, projectPin == null ? currentProject() : projectPin);
         long generationStart = System.currentTimeMillis();
         String generated = ui(() -> {
             try {
-                if (pinnedRevision != null && !pinnedRevision.equals(modelRevision(processItem))) {
+                ProcessItem target = processItem;
+                if (projectPin != null) {
+                    IRepositoryViewObject current = pinnedBuildTarget(projectPin, wanted);
+                    if (!object.getVersion().equals(current.getVersion()) || !object.getLabel().equals(current.getLabel())) {
+                        return "build Job identity changed since validation";
+                    }
+                    if (savedBuild && isDirty(current.getId())) return "editor has unsaved changes";
+                    target = (ProcessItem) current.getProperty().getItem();
+                }
+                if (pinnedRevision != null && !pinnedRevision.equals(modelRevision(target))) {
                     return "the parent model changed since validation";
                 }
                 for (String pin : pinnedItems) {
@@ -3676,11 +3994,15 @@ public final class McpActivator implements BundleActivator {
                 }
                 if (stalePom != null) {
                     deleteJavaNamed(new File(stalePom.getParentFile(), "src/main/java"),
-                        processItem.getProperty().getLabel() + ".java");
+                        target.getProperty().getLabel() + ".java");
                 }
+                final ProcessItem generationItem = target;
                 PlatformUI.getWorkbench().getProgressService().run(true, true, monitor -> {
                     try {
-                        ProcessorUtilities.generateCode(processItem, generationContext, false, false, false, monitor);
+                        if (projectPin != null && !projectPin.equals(currentProject())) {
+                            throw new IllegalStateException("build project changed before generation");
+                        }
+                        ProcessorUtilities.generateCode(generationItem, generationContext, false, false, false, monitor);
                     } catch (Exception problem) {
                         throw new java.lang.reflect.InvocationTargetException(problem);
                     }
@@ -3696,7 +4018,7 @@ public final class McpActivator implements BundleActivator {
             return "{\"ok\":false,\"built\":" + quote(object.getLabel())
                 + ",\"reason\":" + quote(generated) + "}";
         }
-        File pom = findPomFor(object);
+        File pom = findPomFor(object, projectPin == null ? currentProject() : projectPin);
         if (pom == null) {
             return "{\"ok\":false,\"built\":" + quote(object.getLabel())
                 + ",\"reason\":\"no Maven POM for this item's project after code generation\"}";
@@ -4053,21 +4375,21 @@ public final class McpActivator implements BundleActivator {
         if (display == null || display.isDisposed() || display.getThread() == Thread.currentThread()) {
             return action.call();
         }
-        Object[] result = new Object[1];
-        Exception[] failure = new Exception[1];
-        display.syncExec(() -> {
-            try {
-                result[0] = action.call();
-            } catch (Exception problem) {
-                failure[0] = problem;
-            }
-        });
-        if (failure[0] != null) {
-            throw failure[0];
+        return ui(display::syncExec, action);
+    }
+
+    static <T> T ui(Consumer<Runnable> syncExec, Callable<T> action) throws Exception {
+        var task = new FutureTask<>(action);
+        syncExec.accept(task);
+        try {
+            return task.get();
+        } catch (ExecutionException failed) {
+            // Keep the original error off SWT's event loop and propagate it to the request.
+            Throwable cause = failed.getCause();
+            if (cause instanceof Exception exception) throw exception;
+            if (cause instanceof Error error) throw error;
+            throw failed;
         }
-        @SuppressWarnings("unchecked")
-        T value = (T) result[0];
-        return value;
     }
 
 
@@ -4231,7 +4553,7 @@ public final class McpActivator implements BundleActivator {
         }
     }
 
-    private static String quote(String value) {
+    static String quote(String value) {
         if (value == null) {
             return "null";
         }

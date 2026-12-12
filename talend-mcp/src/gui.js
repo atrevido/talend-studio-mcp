@@ -26,6 +26,7 @@ export function guiRequest(config, line, timeoutMs = 15_000) {
     };
     socket.setTimeout(timeoutMs, () => fail(new Error('timeout')));
     socket.on('error', fail);
+    socket.on('end', () => fail(new Error('closed before a complete response')));
     socket.on('connect', () => socket.write(`${line}\n`));
     socket.on('data', (chunk) => {
       buffer += chunk;

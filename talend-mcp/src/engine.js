@@ -15,7 +15,7 @@ function safeToken(value, label) {
   return token;
 }
 
-// Item filters are `label="J_META_*"`, `path="process/Bronze"`, `type="Job"`,
+// Item filters are `label="J_Example*"`, `path="process/Examples"`, `type="Job"`,
 // combined with and/or/not. Only whitespace, command separators and escapes
 // can turn one command into another.
 function safeFilter(value) {
@@ -119,7 +119,7 @@ export function runEngine(config, commands, options = {}) {
   const data = engineData(config);
   if (samePath(data, config.workspace) && studioRunning()) {
     throw new Error(
-      'engine workspace is the workspace the Studio GUI has open; close Studio or set a separate --engine-data',
+      'cannot confirm the engine workspace is free of a running Studio GUI; close Studio or set a separate --engine-data',
     );
   }
   const java = findJava(config);

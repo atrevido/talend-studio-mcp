@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    name: Node server and version parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - run: node scripts/version.mjs
+      - run: npm test
+        working-directory: talend-mcp
+      - name: Check source packaging before tagging
+        if: github.ref_type != 'tag'
+        run: sh scripts/package.sh
+
+  installer:
+    name: Installer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - run: node --test test/install.mjs
+
+  release:
+    name: Source release
+    needs: [node, installer]
+    if: >-
+      github.repository == 'atrevido/talend-studio-mcp' &&
+      github.event_name == 'push' &&
+      github.ref_type == 'tag' &&
+      github.event.created
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a version tag from main
+        shell: bash
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF_NAME" != "v$(tr -d '\r' < VERSION)" ]]; then
+            echo 'Release tag must be vX.Y.Z and match VERSION.' >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo 'Release commit must be in main history.' >&2
+            exit 1
+          fi
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Package and verify source ZIP
+        run: sh scripts/package.sh
+      - name: Prepare release notes from the tagged changelog
+        run: |
+          awk -v tag="$GITHUB_REF_NAME" -v source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/" '
+            $1 == "##" { if (found) exit; found = ($2 == tag); next }
+            found {
+              gsub(/\]\(docs\//, "](" source "docs/")
+              gsub(/\]\(README\.md/, "](" source "README.md")
+              gsub(/\]\(LICENSE\)/, "](" source "LICENSE)")
+              print
+            }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/release-notes.md"; then
+            echo 'CHANGELOG.md must have a nonempty section headed ## vX.Y.Z.' >&2
+            exit 1
+          fi
+      - name: Publish verified release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --no-tags origin "$GITHUB_REF"
+          commit=$(git rev-parse HEAD)
+          if [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$commit" ]]; then
+            echo 'Release tag changed after checkout.' >&2
+            exit 1
+          fi
+          # With assets, gh creates a draft and only publishes after upload succeeds.
+          gh release create "$GITHUB_REF_NAME" \
+            "dist/talend-studio-mcp-$GITHUB_REF_NAME.zip" dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$commit" --verify-tag \
+            --notes-file "$RUNNER_TEMP/release-notes.md" --generate-notes

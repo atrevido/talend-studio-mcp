@@ -4,14 +4,9 @@ STUDIO=${STUDIO:-/Applications/TalendStudio-8/studio}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT="$HERE/build/classes"
 
-JAVAC=${JAVAC:-}
-if [ -z "$JAVAC" ]; then
-  for candidate in "$STUDIO"/../zulu*/Contents/Home/bin/javac "$JAVA_HOME/bin/javac"; do
-    if [ -x "$candidate" ]; then JAVAC="$candidate"; break; fi
-  done
-fi
-if [ -z "$JAVAC" ]; then
-  echo "no javac 21 found: set JAVAC or JAVA_HOME" >&2
+JAVAC=${JAVAC:-${JAVA_HOME:+$JAVA_HOME/bin/javac}}
+if [ -z "$JAVAC" ] || [ ! -x "$JAVAC" ]; then
+  echo "set JAVAC to a Java 21 compiler path or JAVA_HOME to a Java 21 JDK" >&2
   exit 1
 fi
 JAR="$(dirname "$JAVAC")/jar"
