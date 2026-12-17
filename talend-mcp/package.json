@@ -12,6 +12,6 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node test/smoke.mjs && node --test test/gui-create-job.mjs test/gui-edit-job-graph.mjs"
+    "test": "node test/smoke.mjs && node --test test/gui-create-job.mjs test/gui-edit-job-graph.mjs test/gui-routine.mjs"
   }
 }

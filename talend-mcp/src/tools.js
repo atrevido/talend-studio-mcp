@@ -12,6 +12,7 @@ import {
 import { guiRequest } from './gui.js';
 import { createJobSchema, createJob } from './gui-create-job.js';
 import { editJobGraphSchema, editJobGraph } from './gui-edit-job-graph.js';
+import { routineReadSchema, routineWriteSchema, readRoutine, statusRoutine, writeRoutine } from './gui-routine.js';
 
 function text(value) {
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2);
@@ -1197,6 +1198,7 @@ export const tools = [
             properties: {
               item: { type: 'string' },
               expectedVersion: { type: 'string' },
+              expectedRevision: { type: 'string', description: 'Revision from gui_job_graph; refuse changes if the Job or Spark Joblet has changed' },
               ops: {
                 type: 'array',
                 items: {
@@ -1210,6 +1212,8 @@ export const tools = [
                     value: { type: 'string' },
                   },
                   required: ['kind', 'name'],
+                  if: { properties: { kind: { const: 'param' } } },
+                  then: { required: ['node', 'value'] },
                 },
               },
             },
@@ -1257,9 +1261,31 @@ export const tools = [
   },
   {
     name: 'gui_edit_job_graph',
-    description: 'Preview or apply a batch to one existing Standard or Spark Batch Job: rename a FLOW, change a visible node label, safely rename a technical node ID, or move nodes to absolute grid cells. Requires closed editor, original identifiers and a matching revision on apply. Readback verifies the live Studio model, not an independent reload of persisted files. Refuses unsupported or ambiguous references; does not build or run.',
+    description: 'Preview or edit one existing item. For a Standard or Spark Batch Job, rename a FLOW, change a visible label, rename a technical node ID, or move a node to absolute grid cells using original identifiers. '
+      + 'Spark Batch also accepts insertSparkJava (insert a native tJava on a FLOW or physical OUTPUT_1 edge with an explicit new outgoing FLOW label), replaceSparkJoblet (replace a single-input, single-output Joblet instance with a native tJava in place, preserving link labels), or normalizeSparkJavaFlags (set only the existing START, SUBTREE_START and END_OF_FLOW CHECK flags to false on a proven active intermediate tJava; preserves code, label and wiring). Submit one of these operations alone. '
+      + 'Preview returns the generated or existing tJava ID and link labels. Apply requires a Studio bridge with Spark tJava flag support and compares the pinned live graph with the result. Before saving, Studio retains a private backup; a returned backupId identifies ~/.talend-mcp/<backupId>/ on the Studio host, containing design.item and locked.properties. There is no automatic restore or unlock of an existing lock. These operations do not supply Java code, build, or run the Job. '
+      + 'For a Spark Joblet, use a separate structural batch (addNode, setSchema, connect) for one linear FLOW branch: tFixedFlowInput → [tSqlRow →] tLogRow. The source may be new or a compatible active tFixedFlowInput with exactly one free FLOW output whose metadata.name equals the node ID; physical INPUT/OUTPUT ports are not supported in this batch. Use one setSchema per new node, none on existing nodes; structural operations may be in any order. Studio validates topology and schema compatibility. '
+      + 'Dry run by default; apply requires dryRun:false, confirm:true, a matching expectedRevision and a closed editor. Client readback verifies the live Studio model; it does not independently reload persisted files.',
     inputSchema: editJobGraphSchema,
     handler: editJobGraph,
+  },
+  {
+    name: 'gui_routine_read',
+    description: 'Read Java source and revision of one existing custom routine by exact ID in the current Studio project. Refuses a dirty routine editor; never reads an unsaved Java buffer.',
+    inputSchema: routineReadSchema,
+    handler: readRoutine,
+  },
+  {
+    name: 'gui_routine_status',
+    description: 'Inspect the cached repository and editor status of an existing custom Java routine by exact ID. Returns no source; the reported revision is not verified against persisted files, and lock status is not authoritative. Does not refresh, write, or unlock.',
+    inputSchema: routineReadSchema,
+    handler: statusRoutine,
+  },
+  {
+    name: 'gui_routine_write',
+    description: 'Preview or replace the Java source of one existing custom routine through the live Studio repository. The routine editor must be closed. Defaults to dry run; saving requires dryRun:false, confirm:true and a matching expectedRevision, and rereads the result. Does not compile, create or rename routines.',
+    inputSchema: routineWriteSchema,
+    handler: writeRoutine,
   },
   {
     name: 'gui_build',
