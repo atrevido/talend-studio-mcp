@@ -457,6 +457,10 @@ const codeStages = new Set([
   'validate', 'preflight', 'plan', 'lock', 'verifyBaseline', 'mutate', 'preSave', 'backup', 'save', 'verifyLive',
   'verifyDetached', 'verifyPersisted', 'afterSave', 'verifyDetachedRepository', 'verifyRepository', 'releaseLock',
 ]);
+const codeSubstages = new Set([
+  'original-handles', 'resolve-visible', 'acquired-stamp', 'expected-live-graph', 'independent-disk',
+  'reload-verify', 'release-verify',
+]);
 const attachmentReasons = new Set([
   'item-resource-missing', 'properties-resource-missing', 'design-resource-missing',
   'properties-resource-set-missing', 'design-resource-set-missing', 'resource-set-mismatch',
@@ -488,6 +492,8 @@ function codeReceipt(reply, spec) {
     ...(['verified', 'unverified'].includes(reply?.lockRelease) ? { lockRelease: reply.lockRelease } : {}),
     ...(reply?.rollback === 'unverified' ? { rollback: reply.rollback } : {}),
     ...(codeStages.has(reply?.stage) ? { stage: reply.stage } : {}),
+    ...(codeSubstages.has(reply?.substage) ? { substage: reply.substage } : {}),
+    ...(reply?.lookupObject === 'same' || reply?.lookupObject === 'distinct' ? { lookupObject: reply.lookupObject } : {}),
     ...(reason ? { reason } : {}),
     ...(attachmentReasons.has(reply?.attachmentReason) ? { attachmentReason: reply.attachmentReason } : {}),
   };
