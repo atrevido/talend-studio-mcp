@@ -146,6 +146,8 @@ To undo a successful installation, close Studio. Remove the bridge jar at the pr
 
 Spark Batch `tJava` operations include [insertion, Joblet replacement, flag normalization, and `CODE` replacement](docs/ARCHITECTURE.md#edit-a-tjava-in-a-spark-batch-job). See [Native Job Designer](docs/ARCHITECTURE.md#native-job-designer) for graph shapes and save limits, and [Live custom Java routines](docs/ARCHITECTURE.md#live-custom-java-routines) for routine revision and lock behavior.
 
+On Windows, these Spark Batch edits require a private backup location on fixed local NTFS and inbox Windows PowerShell 5.1 for metadata checks. See [Windows private backup requirements](docs/ARCHITECTURE.md#windows-private-backup-requirements) for ownership, permissions, and paths that are refused before saving. This does not enable Windows offline writes or establish that live Studio workflows work on Windows.
+
 #### Maven for live Job builds
 
 `gui_build` and confirmed `gui_create_job` use Maven inside the Studio runtime to package the Job. This is separate from compiling the bridge during installation. The bridge invokes `mvn -B -o` with Studio's `configuration/maven_user_settings.xml`. Required dependencies and plugins must already be in the local repository Maven uses with those settings; this build does not download missing artifacts.
@@ -196,6 +198,8 @@ Creation saves the Job before live readback and packaging. A failed build (inclu
 ## Development
 
 From the repository root, run `(cd talend-mcp && npm test)` for the server smoke, graph-tool, and routine-tool tests. The port-contract test is separate and needs a compatible Spark Joblet dump fixture: in a repository checkout, run `TALEND_MCP_SPARK_JOBLET=/path/to/joblet-dump.json node talend-mcp/test/port-contract.mjs`. See the [release checklist in the source repository](https://github.com/atrevido/talend-studio-mcp/blob/main/AGENTS.md#release-checklist) for local versioning, bridge compilation, and the native test gate, and [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+The standalone Windows CI gate covers the Spark Batch backup policy, not a running Studio or a live repository save.
 
 Bridge protocol: newline-delimited JSON over loopback, one request per line, e.g. `ping`, `items`, `dump <label>`, `apply <json>`, `build <json>`. Replies are single JSON objects.
 

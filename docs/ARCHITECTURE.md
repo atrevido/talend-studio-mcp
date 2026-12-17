@@ -110,6 +110,12 @@ Insert and replace use non-executable native defaults and set the three intermed
 
 The Spark Batch save path verifies the locked baseline, retains a private backup before saving, and verifies the persisted design and repository lock release. A returned `backupId` identifies `~/.talend-mcp/<backupId>/` on the Studio host, with `design.item` and `locked.properties`. Treat backups as sensitive. The bridge does not automatically restore the backup or unlock a pre-existing lock.
 
+#### Windows private backup requirements
+
+The `.talend-mcp` backup root must be on a fixed local NTFS volume, on a path without reparse points (including junctions) in its ancestry. The Windows account running Studio must own both `.talend-mcp` and its immediate parent. The discretionary ACL (DACL) presented by .NET must allow only that account, `SYSTEM`, and the built-in Administrators group on the checked directories and files. The bridge uses inbox Windows PowerShell 5.1 only to check filesystem metadata, not to write backup contents or change permissions.
+
+If the checks fail, the bridge refuses before the native repository save. It does not repair ownership or ACLs; a refused attempt can leave empty backup files or an empty directory. The bridge forces the backup files to storage and reads back their bytes. It does not flush directory entries on Windows; the POSIX path, including its directory flushes, is unchanged.
+
 ## Live custom Java routines
 
 Use `gui_items` to obtain the exact ID of an existing custom routine in the current Java project. `gui_routine_read` returns source and a revision and refuses a dirty editor. `gui_routine_status` returns cached editor and repository status without source; its revision is not verified against persisted files, and its lock state is not authoritative. It does not refresh or unlock the routine.

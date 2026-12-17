@@ -463,6 +463,8 @@ const attachmentReasons = new Set([
 ]);
 const codeErrorReasons = new Set([
   ...attachmentReasons,
+  'windows-backup-preflight', 'windows-backup-empty', 'windows-backup-launch', 'windows-backup-timeout',
+  'windows-backup-interrupted', 'windows-backup-cleanup', 'windows-backup-io',
   'post-save-model-handles-changed', 'post-save-detached-identity-changed', 'post-save-detached-resource-uri-changed',
   'post-save-detached-properties-attachment-changed', 'post-save-detached-design-attachment-changed',
   'spark-batch-version-mismatch', 'post-save-attachment-handles-changed', 'post-save-live-graph-mismatch',
