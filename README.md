@@ -48,7 +48,7 @@ node scripts/install.mjs --studio "/path/to/studio"
 
 Pass the installation root that contains `plugins/`. The shell wrapper is `./install.sh --studio "/path/to/studio"`; the PowerShell wrapper is `.\install.ps1 --studio "C:\path\to\studio"`. Both take the same `--dry-run` option. Keep the backup path printed by the installer.
 
-Installer fixture tests run in CI on Linux, macOS, and Windows. That coverage does not verify the bridge, MCP tool workflows, or Job builds in a running Studio on Windows. The live build path uses POSIX conventions; see [Maven for live Job builds](#maven-for-live-job-builds).
+Installer fixture tests run automatically on Linux and Windows. To include macOS, select **Actions → CI → Run workflow** and enable the macOS option. That coverage does not verify the bridge, MCP tool workflows, or Job builds in a running Studio on Windows. The live build path uses POSIX conventions; see [Maven for live Job builds](#maven-for-live-job-builds).
 
 Start Studio with its platform launcher and `-clean` once after installation. Once the workbench opens, verify the bridge (POSIX shell example):
 
