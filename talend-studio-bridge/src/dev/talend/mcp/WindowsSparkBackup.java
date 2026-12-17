@@ -19,7 +19,9 @@ import java.nio.file.Path;
 import java.nio.file.attribute.AclEntry;
 import java.nio.file.attribute.AclEntryPermission;
 import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.FileAttribute;
+import java.nio.file.attribute.UserPrincipal;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.EnumSet;
@@ -173,18 +175,21 @@ final class WindowsSparkBackup {
             attest(system32, systemRoot, root, id, "preflight");
 
             var owner = Files.getOwner(root, NOFOLLOW_LINKS);
-            var allowOwner = AclEntry.newBuilder().setType(AclEntryType.ALLOW).setPrincipal(owner)
-                .setPermissions(EnumSet.allOf(AclEntryPermission.class)).build();
+            var ownerOnly = List.of(AclEntry.newBuilder().setType(AclEntryType.ALLOW).setPrincipal(owner)
+                .setPermissions(EnumSet.allOf(AclEntryPermission.class)).build());
             FileAttribute<List<AclEntry>> initialAcl = new FileAttribute<>() {
                 @Override public String name() { return "acl:acl"; }
-                @Override public List<AclEntry> value() { return List.of(allowOwner); }
+                @Override public List<AclEntry> value() { return ownerOnly; }
             };
             Path directory = Files.createDirectory(root.resolve(id), initialAcl);
+            setFreshAcl(directory, owner, ownerOnly);
             Path designPath = directory.resolve(DESIGN);
             Path propertiesPath = directory.resolve(PROPERTIES);
             var options = Set.of(CREATE_NEW, WRITE, NOFOLLOW_LINKS);
             try (var designFile = FileChannel.open(designPath, options, initialAcl);
                  var propertiesFile = FileChannel.open(propertiesPath, options, initialAcl)) {
+                setFreshAcl(designPath, owner, ownerOnly);
+                setFreshAcl(propertiesPath, owner, ownerOnly);
                 checkpoint.run(directory);
                 attest(system32, systemRoot, root, id, "empty");
                 if (designFile.size() != 0 || propertiesFile.size() != 0) throw new IOException();
@@ -202,6 +207,14 @@ final class WindowsSparkBackup {
             throw new Failure(Thread.currentThread().isInterrupted()
                 ? "windows-backup-interrupted" : "windows-backup-io");
         }
+    }
+
+    private static void setFreshAcl(Path path, UserPrincipal owner, List<AclEntry> ownerOnly) throws IOException {
+        var view = Files.getFileAttributeView(path, AclFileAttributeView.class, NOFOLLOW_LINKS);
+        if (view == null) throw new IOException();
+        // The token's default owner can be Administrators even with an explicit initial ACL.
+        if (!owner.equals(view.getOwner())) view.setOwner(owner);
+        view.setAcl(ownerOnly);
     }
 
     private static boolean absoluteDrivePath(Path path) {
