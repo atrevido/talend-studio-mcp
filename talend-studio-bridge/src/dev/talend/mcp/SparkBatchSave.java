@@ -22,7 +22,9 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -100,29 +102,54 @@ final class SparkBatchSave {
             return new SaveHandles(property, design, property.eResource(), design.eResource(), property.eResource().getResourceSet());
         }
 
-        boolean lostAttachment(MapReduceProcessItem item) {
-            return item.eResource() == null || property.eResource() == null || design.eResource() == null;
+        String attachmentLoss(MapReduceProcessItem item) {
+            Resource prop = property.eResource(), process = design.eResource();
+            if (item.eResource() == null) return "item-resource-missing";
+            if (prop == null) return "properties-resource-missing";
+            if (process == null) return "design-resource-missing";
+            if (prop.getResourceSet() == null) return "properties-resource-set-missing";
+            if (process.getResourceSet() == null) return "design-resource-set-missing";
+            return prop.getResourceSet() != process.getResourceSet() ? "resource-set-mismatch" : null;
+        }
+
+        private boolean sameObjects(MapReduceProcessItem item) {
+            return item.eGet(PropertiesPackage.Literals.ITEM__PROPERTY, false) == property
+                && item.eGet(PropertiesPackage.Literals.PROCESS_ITEM__PROCESS, false) == design;
+        }
+
+        boolean stableAttachment(MapReduceProcessItem item) {
+            return sameObjects(item) && item.eResource() == props && property.eResource() == props
+                && design.eResource() == graph && props.getResourceSet() == resources && graph.getResourceSet() == resources;
         }
 
         void verifyDetach(MapReduceProcessItem item, Identity pinned, ProcessType expected) {
             // Read the original handles without resolving them or treating a replacement as evidence.
             var state = item.eGet(PropertiesPackage.Literals.ITEM__STATE, false);
-            require(item.eGet(PropertiesPackage.Literals.ITEM__PROPERTY, false) == property
-                && item.eGet(PropertiesPackage.Literals.PROCESS_ITEM__PROCESS, false) == design
-                && pinned.id.equals(property.getId()) && pinned.label.equals(property.getLabel())
+            require(sameObjects(item), "post-save-model-handles-changed");
+            require(pinned.id.equals(property.getId()) && pinned.label.equals(property.getLabel())
                 && pinned.version.equals(property.getVersion())
                 && state instanceof ItemState itemState && !itemState.isDeleted() && Objects.equals(pinned.path, itemState.getPath()),
-                "detached Spark Batch target identity changed");
-            require(retained(item.eResource(), props, pinned.props)
-                && retained(property.eResource(), props, pinned.props)
-                && retained(design.eResource(), graph, pinned.design), "detached Spark Batch resource attachment changed");
+                "post-save-detached-identity-changed");
+            require(pinned.props.equals(props.getURI()) && pinned.design.equals(graph.getURI()),
+                "post-save-detached-resource-uri-changed");
+            require(retained(item.eResource(), props) && retained(property.eResource(), props),
+                "post-save-detached-properties-attachment-changed");
+            Resource currentGraph = design.eResource();
+            // The native MapReduce save handler can move the same ProcessType into its
+            // XmiResourceManager's resource at the same URI, leaving the properties untouched.
+            boolean nativeGraphTransfer = currentGraph != null && currentGraph != graph
+                && item.eResource() == props && property.eResource() == props && props.getResourceSet() == resources
+                && graph.getResourceSet() == resources && currentGraph.getResourceSet() != null
+                && currentGraph.getResourceSet() != resources && pinned.design.equals(currentGraph.getURI())
+                && !graph.getContents().contains(design);
+            require(retained(currentGraph, graph) || nativeGraphTransfer, "post-save-detached-design-attachment-changed");
             if (design.eResource() != null || !design.eIsProxy()) {
                 require(sameDesign(expected, design), "live Spark Batch graph changed during detachment");
             }
         }
 
-        private boolean retained(Resource actual, Resource prior, URI uri) {
-            return uri.equals(prior.getURI()) && (actual == null || actual == prior && actual.getResourceSet() == resources);
+        private boolean retained(Resource actual, Resource prior) {
+            return actual == null || actual == prior && (actual.getResourceSet() == resources || actual.getResourceSet() == null);
         }
     }
 
@@ -156,6 +183,9 @@ final class SparkBatchSave {
             "cannot prove the Spark Batch repository lock is clear");
         var op = Json.map(request.ops().getFirst());
         String kind = (String) op.get("op");
+        if ("setSparkJavaCode".equals(kind)) {
+            require(identity.version.equals(op.get("expectedVersion")), "spark-batch-version-mismatch");
+        }
         boolean replace = "replaceSparkJoblet".equals(kind);
         if (replace) {
             try {
@@ -213,7 +243,7 @@ final class SparkBatchSave {
 
         Delta delta = null;
         boolean rollbackUnverified = false;
-        boolean detached = false;
+        String attachmentReason = null;
         MapReduceProcessItem releaseItem = item;
         String stage = "verifyBaseline";
         String error = null;
@@ -226,7 +256,7 @@ final class SparkBatchSave {
             require(sameDesign(baseline, item.getProcess()), "locked Spark Batch graph changed");
 
             stage = "mutate";
-            delta = Delta.stage(item.getProcess(), expected, kind, op.get("node"));
+            delta = Delta.stage(item.getProcess(), expected, kind, op);
             delta.apply();
             require(sameDesign(expected, item.getProcess()), "native Spark Batch graph does not match the plan before save");
 
@@ -245,8 +275,8 @@ final class SparkBatchSave {
             attempt.saveCalled = true;
             factory.save(project, item, true);
             stage = "verifyLive";
-            detached = handles.lostAttachment(item);
-            if (detached) {
+            attachmentReason = handles.attachmentLoss(item);
+            if (attachmentReason != null) {
                 releaseItem = null;
                 stage = "verifyDetached";
                 handles.verifyDetach(item, identity, expected);
@@ -257,8 +287,11 @@ final class SparkBatchSave {
                 verifyDisk(fresh, expected);
                 releaseItem = fresh;
             } else {
-                require(identity.equals(identity(item)) && sameDesign(expected, item.getProcess()),
-                    "native save changed the live Spark Batch graph or identity");
+                boolean stableAttachment = handles.stableAttachment(item);
+                if (!stableAttachment) releaseItem = null;
+                verifyPinnedIdentity(identity, identity(item));
+                require(stableAttachment, "post-save-attachment-handles-changed");
+                require(sameDesign(expected, item.getProcess()), "post-save-live-graph-mismatch");
                 stage = "verifyPersisted";
                 verifyDisk(item, expected);
             }
@@ -276,7 +309,8 @@ final class SparkBatchSave {
 
         // Even if save threw, don't unlock using the possibly dirty/stale writable model.
         // Reload and confirm the exact current lock before the one native release attempt.
-        Release release = releaseItem == null ? new Release(null, null, "detached target or lock ownership could not be verified")
+        boolean detached = attachmentReason != null;
+        Release release = releaseItem == null ? new Release(null, null, error)
             : release(project, identity, releaseItem, acquired, detached ? expected : null);
         try {
             if (error == null) {
@@ -292,12 +326,13 @@ final class SparkBatchSave {
         } catch (Exception | LinkageError problem) {
             error = diagnostic(problem);
         }
+        String attachment = detached ? ",\"attachmentReason\":" + quote(attachmentReason) : "";
         if (error != null) {
             return failure(attempt.saveCalled || rollbackUnverified, stage, error, releaseField(release.error), receipt + attempt.backupField()
-                + (rollbackUnverified ? ",\"rollback\":\"unverified\"" : ""));
+                + attachment + (rollbackUnverified ? ",\"rollback\":\"unverified\"" : ""));
         }
         return "{\"ok\":true,\"applied\":true,\"lockRelease\":\"verified\",\"revision\":"
-            + quote(release.released.revision) + receipt + attempt.backupField() + "}";
+            + quote(release.released.revision) + receipt + attempt.backupField() + attachment + "}";
     }
 
     private static boolean verifiedReadback(Readback readback, ProcessType expected, String priorRevision) {
@@ -381,13 +416,21 @@ final class SparkBatchSave {
 
     private static Identity identity(MapReduceProcessItem item) {
         var property = item.getProperty();
+        require(property != null, "property-missing");
         var props = property.eResource();
         var design = designResource(item);
-        require(props != null && design != null && props == item.eResource() && props != design
-            && props.getResourceSet() != null && props.getResourceSet() == design.getResourceSet()
-            && props.getURI() != null && design.getURI() != null
-            && property.getId() != null && property.getLabel() != null && property.getVersion() != null,
-            "Spark Batch repository resources or identity are not attached");
+        require(props != null, "properties-resource-missing");
+        require(design != null, "design-resource-missing");
+        require(props == item.eResource(), "property-item-resource-mismatch");
+        require(props != design, "properties-design-resource-alias");
+        require(props.getResourceSet() != null, "properties-resource-set-missing");
+        require(design.getResourceSet() != null, "design-resource-set-missing");
+        require(props.getResourceSet() == design.getResourceSet(), "resource-set-mismatch");
+        require(props.getURI() != null, "properties-uri-missing");
+        require(design.getURI() != null, "design-uri-missing");
+        require(property.getId() != null, "property-id-missing");
+        require(property.getLabel() != null, "property-label-missing");
+        require(property.getVersion() != null, "property-version-missing");
         synchronizedFile(props);
         synchronizedFile(design);
         return new Identity(property.getId(), property.getLabel(), property.getVersion(),
@@ -400,6 +443,15 @@ final class SparkBatchSave {
             var file = ResourcesPlugin.getWorkspace().getRoot().getFile(new org.eclipse.core.runtime.Path(uri.toPlatformString(true)));
             require(file.exists() && file.isSynchronized(IResource.DEPTH_ZERO), "Spark Batch resource changed outside Studio; refresh first");
         }
+    }
+
+    private static void verifyPinnedIdentity(Identity pinned, Identity actual) {
+        require(pinned.id.equals(actual.id), "repository-id-changed");
+        require(pinned.label.equals(actual.label), "repository-label-changed");
+        require(pinned.version.equals(actual.version), "repository-version-changed");
+        require(Objects.equals(pinned.path, actual.path), "repository-item-path-changed");
+        require(pinned.props.equals(actual.props), "properties-uri-changed");
+        require(pinned.design.equals(actual.design), "design-uri-changed");
     }
 
     private LockStamp stamp(MapReduceProcessItem item) {
@@ -467,7 +519,7 @@ final class SparkBatchSave {
         require(project.getTechnicalLabel().equals(activeProject.get()), "Spark Batch edit project changed");
         closed(pinned.id);
         Property before = prior.getProperty();
-        require(pinned.equals(identity(prior)), "Spark Batch resource attachment changed before reload");
+        verifyPinnedIdentity(pinned, identity(prior));
         Property property = factory.reload(before);
         MapReduceProcessItem fresh = checkedItem(project, property);
         require(property != before && fresh != prior && pinned.equals(identity(fresh)),
@@ -616,14 +668,20 @@ final class SparkBatchSave {
         private int attempted;
 
         @SuppressWarnings("unchecked")
-        static Delta stage(ProcessType live, ProcessType expected, String kind, Object node) {
+        static Delta stage(ProcessType live, ProcessType expected, String kind, Map<String, Object> op) {
             var delta = new Delta();
             List<NodeType> nodes = live.getNode(), nextNodes = expected.getNode();
             List<ConnectionType> edges = live.getConnection(), nextEdges = expected.getConnection();
             if ("normalizeSparkJavaFlags".equals(kind)) {
                 require(nextNodes.size() == nodes.size() && nextEdges.size() == edges.size(),
                     "unexpected Spark Batch normalization list sizes");
-                delta.flags(nodes, nextNodes, node);
+                delta.flags(nodes, nextNodes, op.get("node"));
+                return delta;
+            }
+            if ("setSparkJavaCode".equals(kind)) {
+                require(nextNodes.size() == nodes.size() && nextEdges.size() == edges.size(),
+                    "unexpected Spark Batch CODE plan list sizes");
+                delta.code(nodes, nextNodes, Json.list(op.get("updates")));
                 return delta;
             }
             boolean insert = "insertSparkJava".equals(kind);
@@ -667,21 +725,56 @@ final class SparkBatchSave {
         }
 
         private void flags(List<NodeType> live, List<NodeType> expected, Object id) {
-            int matched = -1;
-            for (int i = 0; i < live.size(); i++) {
-                var name = EditJobGraph.parameter(live.get(i).getElementParameter(), "UNIQUE_NAME");
-                if (name == null || !Objects.equals(id, name.getValue())) continue;
-                require(matched < 0, "Spark Batch normalization target is ambiguous");
-                matched = i;
-            }
-            require(id instanceof String && matched >= 0 && "tJava".equals(live.get(matched).getComponentName()),
-                "Spark Batch normalization target is not an exact tJava node");
+            int matched = javaNode(live, id);
             for (String name : List.of("START", "SUBTREE_START", "END_OF_FLOW")) {
                 ElementParameterType current = flag(live.get(matched), name);
                 ElementParameterType next = flag(expected.get(matched), name);
                 require("false".equals(next.getValue()), "Spark Batch normalization requires false planned flags");
                 assign(current::getValue, current::setValue, next.getValue());
             }
+        }
+
+        private void code(List<NodeType> live, List<NodeType> expected, List<?> updates) {
+            var seen = new HashSet<String>();
+            require(!updates.isEmpty(), "empty Spark Batch CODE updates");
+            for (Object raw : updates) {
+                var update = Json.map(raw);
+                require(update.get("node") instanceof String id && seen.add(id.toLowerCase(Locale.ROOT))
+                    && update.get("code") instanceof String,
+                    "invalid or duplicate Spark Batch CODE target");
+                int index = javaNode(live, update.get("node"));
+                require(index == javaNode(expected, update.get("node")), "Spark Batch CODE plan moved a target");
+                ElementParameterType current = codeParam(live.get(index));
+                ElementParameterType next = codeParam(expected.get(index));
+                require(update.get("code").equals(next.getValue()), "Spark Batch CODE plan differs from the requested value");
+                assign(current::getValue, current::setValue, next.getValue());
+            }
+        }
+
+        private static int javaNode(List<NodeType> live, Object id) {
+            int matched = -1;
+            for (int i = 0; i < live.size(); i++) {
+                var name = EditJobGraph.parameter(live.get(i).getElementParameter(), "UNIQUE_NAME");
+                if (!(id instanceof String key) || name == null || !key.equalsIgnoreCase(name.getValue())) continue;
+                require(key.equals(name.getValue()) && matched < 0, "Spark Batch tJava target is ambiguous");
+                matched = i;
+            }
+            require(id instanceof String && matched >= 0 && "tJava".equals(live.get(matched).getComponentName()),
+                "Spark Batch target is not an exact tJava node");
+            return matched;
+        }
+
+        private static ElementParameterType codeParam(NodeType node) {
+            ElementParameterType found = null;
+            for (Object value : node.getElementParameter()) {
+                var p = (ElementParameterType) value;
+                if (!"CODE".equalsIgnoreCase(p.getName())) continue;
+                require(found == null && "CODE".equals(p.getName()) && "MEMO_EDITOR_JAVA".equals(p.getField()) && p.getValue() != null,
+                    "Spark Batch CODE is not a unique native Java value");
+                found = p;
+            }
+            require(found != null, "Spark Batch CODE parameter is missing");
+            return found;
         }
 
         private static ElementParameterType flag(NodeType node, String name) {

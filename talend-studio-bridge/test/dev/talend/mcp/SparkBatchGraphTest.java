@@ -2,6 +2,7 @@ package dev.talend.mcp;
 
 import static dev.talend.mcp.EditJobGraph.parameter;
 import static dev.talend.mcp.McpActivator.param;
+import static dev.talend.mcp.McpActivator.quote;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -44,6 +45,9 @@ public final class SparkBatchGraphTest {
     private static final String NORMALIZE = """
         {"op":"normalizeSparkJavaFlags","node":"tJava_2"}
         """;
+    private static final String BEFORE_CODE_1 = "// existing α\r\n";
+    private static final String AFTER_CODE_1 = "int marker = 17;\n";
+    private static final String AFTER_CODE_2 = "String text = \"雪 😀 <&>\";\r\n// preserve\tCRLF\r\n";
     private static final String INSERT_DIFF = """
         {"op":"insertSparkJava","node":"tJava_2","x":220,"y":240,"from":"source_1","to":"sink_1","inputLabel":"readRows","outputLabel":"patchedRows"}
         """;
@@ -52,6 +56,11 @@ public final class SparkBatchGraphTest {
         """;
     private static final String NORMALIZE_DIFF = """
         {"op":"normalizeSparkJavaFlags","node":"tJava_2","x":220,"y":240,"from":"source_1","to":"sink_1","inputLabel":"readRows","outputLabel":"patchedRows"}
+        """;
+    private static final String CODE_DIFF = """
+        {"op":"setSparkJavaCode","updates":[
+          {"node":"tJava_2","beforeSha256":"bd1a1c5008dadcf4da3346e17a9b5f7e753b91a13cc604dd3fd8b673474364d5","afterSha256":"c82b6730941394723bc3d03898d8f9ccd336d92a342b3a37673e2ee01fab457c"},
+          {"node":"tJava_1","beforeSha256":"41777e6861cacb788f499002d789a9868dca4e057caac2743c47457864574c3a","afterSha256":"966cb8fb04c4b5afe93f8e8be13a5b82367daea09e84c5157b726430ea386546"}]}
         """;
 
     public static void main(String[] args) throws Exception {
@@ -63,6 +72,7 @@ public final class SparkBatchGraphTest {
         replace(root, true);
         replaceTMap(root);
         normalize(root, args.length > 1 ? Path.of(args[1]) : null);
+        codeUpdates(root);
         refusals();
         mapperRefusals();
         flagRefusals(root);
@@ -228,6 +238,90 @@ public final class SparkBatchGraphTest {
 
     private static SparkBatchGraph.Plan normalizePlan(ProcessType process) throws Exception {
         return SparkBatchGraph.plan(process, request(NORMALIZE));
+    }
+
+    private static void codeUpdates(Path root) throws Exception {
+        var fixture = load(root.resolve("insert-after.item"));
+        var java1 = node(fixture, 2);
+        java1.getElementParameter().add(param("CODE", "MEMO_EDITOR_JAVA", BEFORE_CODE_1));
+        java1.getElementParameter().add(param("CLASS_CODE", "MEMO_EDITOR_JAVA", "// keep first class"));
+        java1.getElementParameter().add(param("LABEL", "TEXT", "Keep first label"));
+        var before = root.resolve("code-before.item");
+        save(before, fixture);
+        byte[] beforeBytes = Files.readAllBytes(before);
+        var original = load(before);
+        equal(parameter(node(original, 2).getElementParameter(), "CODE").getValue(), BEFORE_CODE_1);
+        String operation = codeOperation(codeUpdate("tJava_2", AFTER_CODE_2) + "," + codeUpdate("tJava_1", AFTER_CODE_1));
+        var preview = SparkBatchGraph.plan(original, request(operation));
+        equal(Json.parse(preview.diff()), Json.parse(CODE_DIFF));
+        var appliedRequest = EditJobGraph.parse(payload(operation).replace("\"ops\":", "\"dryRun\":false,\"confirm\":true,"
+            + "\"expectedRevision\":" + quote("7".repeat(64)) + ",\"ops\":"));
+        var apply = SparkBatchGraph.plan(original, appliedRequest);
+        equal(preview.diff(), apply.diff());
+        var after = savePlan(root, "code", operation, apply);
+        var wanted = EcoreUtil.copy(original);
+        paramValue(node(wanted, 2), "CODE", AFTER_CODE_1);
+        paramValue(node(wanted, 4), "CODE", AFTER_CODE_2);
+        same(after, wanted); // Full independent XMI reread, not just string inspection of the two edits.
+        same(preview.expected(), wanted);
+        assertIntact(original, before, beforeBytes);
+        codeRefusals(original);
+        System.out.println("PASS: ordered code-only XMI batch with exact CRLF/unicode/digests, no secret echo, and atomic refusals");
+    }
+
+    private static void codeRefusals(ProcessType original) throws Exception {
+        var process = EcoreUtil.copy(original);
+        String first = codeUpdate("tJava_2", AFTER_CODE_2);
+        String next = codeUpdate("tJava_1", AFTER_CODE_1);
+        String bad = "synthetic-input-must-not-leak";
+        rejectCode(process, codeOperation(""), "spark-java-code-invalid-request");
+        rejectCode(process, codeOperation(String.join(",", java.util.Collections.nCopies(65, first))),
+            "spark-java-code-invalid-request");
+        rejectCode(process, codeOperation(first + "," + quote(bad)), "spark-java-code-invalid-request");
+        rejectCode(process, codeOperation(first).replace("\"updates\"", "\"unknownField\""), "spark-java-code-invalid-request");
+        rejectCode(process, codeOperation(first + ",{\"node\":\"tJava_1\",\"code\":" + quote(bad) + ",\"field\":\"CLASS_CODE\"}"),
+            "spark-java-code-invalid-request");
+        rejectCode(process, codeOperation(first).replace("\"expectedVersion\":\"0.1\",", ""), "spark-java-code-invalid-request");
+        rejectCode(process, codeOperation(first + "," + first), "spark-java-code-target-invalid");
+        rejectCode(process, codeOperation(first + "," + codeUpdate("TJava_2", AFTER_CODE_1)), "spark-java-code-target-invalid");
+        rejectCode(process, codeOperation(first + "," + codeUpdate("sink_1", AFTER_CODE_1)), "spark-java-code-target-invalid");
+        rejectCode(process, codeOperation(first + "," + codeUpdate("missing", AFTER_CODE_1)), "spark-java-code-target-invalid");
+        rejectCode(process, codeOperation(first + "," + codeUpdate(bad + "!", AFTER_CODE_1)), "spark-java-code-target-invalid");
+        for (String invalid : List.of("", " \r\n\t", "\u00a0", bad + (char) 0, bad + (char) 0xfffe,
+                bad + (char) 0xd800, bad + (char) 0xdc00))
+            rejectCode(process, codeOperation(first + "," + codeUpdate("tJava_1", invalid)), "spark-java-code-value-invalid");
+        rejectCode(process, codeOperation(first + ",{\"node\":\"tJava_1\",\"code\":null}"), "spark-java-code-value-invalid");
+        rejectCode(process, codeOperation(first + "," + codeUpdate("tJava_1", BEFORE_CODE_1)), "spark-java-code-unchanged");
+        var java1 = node(process, 2);
+        var params = java1.getElementParameter();
+        var code = parameter(params, "CODE");
+        code.setField("MEMO");
+        rejectCode(process, codeOperation(first + "," + next), "spark-java-code-parameter-invalid");
+        code.setField("MEMO_EDITOR_JAVA");
+        params.add(EcoreUtil.copy(code));
+        rejectCode(process, codeOperation(first + "," + next), "spark-java-code-parameter-invalid");
+        params.removeLast();
+        code.setName("code");
+        rejectCode(process, codeOperation(first + "," + next), "spark-java-code-parameter-invalid");
+        code.setName("CODE");
+        code.setValue(null);
+        rejectCode(process, codeOperation(first + "," + next), "spark-java-code-parameter-invalid");
+        code.setValue("");
+        var populated = SparkBatchGraph.plan(process, request(codeOperation(next))).expected();
+        equal(parameter(node(populated, 2).getElementParameter(), "CODE").getValue(), AFTER_CODE_1);
+        equal(code.getValue(), "");
+        var ambiguous = EcoreUtil.copy(java1);
+        paramValue(ambiguous, "UNIQUE_NAME", "TJava_1");
+        process.getNode().add(ambiguous);
+        rejectCode(process, codeOperation(first + "," + next), "spark-java-code-target-invalid");
+    }
+
+    private static String codeOperation(String updates) {
+        return "{\"op\":\"setSparkJavaCode\",\"expectedVersion\":\"0.1\",\"updates\":[" + updates + "]}";
+    }
+
+    private static String codeUpdate(String node, String code) {
+        return "{\"node\":" + quote(node) + ",\"code\":" + quote(code) + "}";
     }
 
     private static void flagRefusals(Path root) throws Exception {

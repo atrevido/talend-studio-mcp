@@ -33,7 +33,7 @@ const edited = `<talendfile:ProcessType>
 const hash = (xml) => createHash('sha256').update(xml, 'utf8').digest('hex');
 const revision = hash(edited);
 
-async function bridge(t, handler) {
+async function bridge(t, handler, { raw = false } = {}) {
   const calls = [];
   const server = net.createServer((socket) => {
     socket.setEncoding('utf8');
@@ -43,7 +43,8 @@ async function bridge(t, handler) {
       if (!buffer.includes('\n')) return;
       const line = buffer.slice(0, buffer.indexOf('\n'));
       calls.push(line);
-      socket.end(`${JSON.stringify(handler(line))}\n`);
+      const response = handler(line);
+      socket.end(`${raw ? response : JSON.stringify(response)}\n`);
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -590,7 +591,7 @@ const sparkSpec = (op, apply = true, baseline = sparkBefore) => ({
 
 async function sparkBridge(t, change, after, { beforeDump = {}, afterDump = {}, receipt = {}, baseline = sparkBefore, item = sparkItem } = {}) {
   const identity = { id: item, label: 'SparkExample', version: '0.1', type: sparkBatchType };
-  const dump = (xml) => ({ ok: true, ...identity, sparkJavaFlags: true, revision: hash(xml), xml });
+  const dump = (xml) => ({ ok: true, ...identity, sparkJavaFlags: true, sparkJavaCode: true, revision: hash(xml), xml });
   let wrote = false;
   return bridge(t, (line) => {
     if (line === `dump ${item}`) return wrote ? { ...dump(after), ...afterDump } : { ...dump(baseline), ...beforeDump };
@@ -622,6 +623,167 @@ function flagFailures(xml, node) {
     changeFixtureParameter(xml, node, flag, (tag) => tag.replace('field="CHECK"', 'field="TEXT"')),
   ]);
 }
+
+const sparkCodeBackup = 'graph-backup-12345678-9abc-4def-8123-456789abcdef';
+const codeParameter = (value) => `<elementParameter field="MEMO_EDITOR_JAVA" name="CODE" value="${value
+  .replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;')
+  .replaceAll('\r', '&#xD;').replaceAll('\n', '&#xA;').replaceAll('\t', '&#x9;')}"/>`;
+const codeNodes = Array.from({ length: 7 }, (_, i) => `Snippet_${i + 1}`);
+const codeUpdates = codeNodes.map((node) => ({ node, code: `// CODENOTE_${node}: ${'界'.repeat(2700)}\r\n\tlabel("é 🚀 & <");\r\n` }));
+const codeBefore = sparkXml(codeNodes.map((node, i) => fixtureNode(node, 'tJava', 20 * i, 40, node, 'FLOW', integerSchema)
+  .replace(/<elementParameter name="CODE"[^>]+\/>/, codeParameter(`// before: ${node}\r\n`))), []);
+const codeAfter = codeUpdates.reduce((xml, { node, code }) =>
+  changeFixtureParameter(xml, node, 'CODE', () => codeParameter(code)), codeBefore);
+const codeOp = { op: 'setSparkJavaCode', expectedVersion: '0.1', updates: codeUpdates };
+const codeChange = { op: codeOp.op, updates: codeUpdates.map(({ node, code }) => ({
+  node, beforeSha256: hash(`// before: ${node}\r\n`), afterSha256: hash(code),
+})) };
+const codeSpec = (op = codeOp, apply = true, baseline = codeBefore) => sparkSpec(op, apply, baseline);
+const codeLine = (args, apply = args.dryRun === false) =>
+  `editJobGraph ${JSON.stringify({ ...args, dryRun: !apply, confirm: apply, grid: args.grid ?? 10 })}`;
+
+test('Spark Java CODE preview and apply preserve seven UTF-8/CRLF updates over 54KB through one write', async (t) => {
+  const edit = toolMap.get('gui_edit_job_graph').handler;
+  for (const apply of [false, true]) {
+    const args = codeSpec(codeOp, apply);
+    const stub = await sparkBridge(t, codeChange, codeAfter, { baseline: codeBefore,
+      receipt: apply ? { backupId: sparkCodeBackup, attachmentReason: 'resource-set-mismatch' } : {},
+    });
+    const result = await edit(stub.config, args);
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.applied, apply);
+    assert.deepEqual(result.changes, [codeChange]);
+    if (apply) {
+      assert.equal(result.graphVerified, true);
+      assert.equal(result.backupId, sparkCodeBackup);
+      assert.equal(result.attachmentReason, 'resource-set-mismatch');
+      assert.equal(stub.calls[0], `dump ${sparkItem}`);
+      assert.equal(stub.calls[2], `dump ${sparkItem}`);
+    }
+    assert.doesNotMatch(JSON.stringify(result), /CODENOTE_/);
+    const line = stub.calls[apply ? 1 : 0];
+    assert.ok(Buffer.byteLength(`${line}\n`, 'utf8') > 54_000);
+    assert.equal(hash(line), hash(codeLine(args)));
+    assert.equal(stub.calls.length, apply ? 3 : 1);
+  }
+});
+
+test('Spark Java CODE rejects oversized complete UTF-8 wire and malformed batches before bridge contact', async (t) => {
+  const edit = toolMap.get('gui_edit_job_graph').handler;
+  const stub = await sparkBridge(t, codeChange, codeAfter, { baseline: codeBefore });
+  const single = (code) => ({ ...codeOp, updates: [{ node: codeNodes[0], code }] });
+  const wide = '界'.repeat(42_000);
+  const atLimit = wide + 'x'.repeat(131_072 - Buffer.byteLength(`${codeLine(codeSpec(single(wide)))}\n`, 'utf8'));
+  const oversized = codeSpec(single(`${atLimit}x`));
+  assert.equal(Buffer.byteLength(`${codeLine(oversized)}\n`, 'utf8'), 131_073);
+  assert.ok(codeLine(oversized).length < 131_072);
+  const wrongOps = [
+    { ...codeOp, expectedVersion: '0.1\n' }, { ...codeOp, updates: [] },
+    { ...codeOp, updates: Array.from({ length: 65 }, (_, i) => ({ node: `Node_${i}`, code: 'x;' })) },
+    { ...codeOp, updates: [codeUpdates[0], { ...codeUpdates[1], node: codeUpdates[0].node.toLowerCase() }] },
+    { ...codeOp, updates: [{ ...codeUpdates[0], unknown: true }] },
+    single(' \t\r\n'), single('\0'), single('work();\u000b'), single('work();\ufffe'), single('\uD800'),
+  ];
+  for (const args of [oversized, ...wrongOps.map((op) => codeSpec(op)),
+    { ...codeSpec(), ops: [codeOp, insertOp] }, { ...codeSpec(), expectedRevision: undefined }]) {
+    const result = await edit(stub.config, args);
+    assert.deepEqual([result.ok, result.applied, result.step], [false, false, 'validate']);
+  }
+  assert.deepEqual(stub.calls, []);
+  const accepted = await edit(stub.config, codeSpec(single(atLimit)));
+  assert.notEqual(accepted.step, 'validate');
+  assert.equal(Buffer.byteLength(`${stub.calls[1]}\n`, 'utf8'), 131_072);
+});
+
+test('Spark Java CODE rejects missing support, version mismatch, ambiguous CODE and unchanged values before write', async (t) => {
+  const edit = toolMap.get('gui_edit_job_graph').handler;
+  const node = codeNodes[0];
+  for (const [baseline, options, op] of [
+    [codeBefore, { beforeDump: { sparkJavaCode: undefined } }, codeOp],
+    [codeBefore, { beforeDump: { version: '0.2' } }, codeOp],
+    [codeBefore, {}, { ...codeOp, updates: [{ node, code: `// before: ${node}\r\n` }] }],
+    [changeFixtureParameter(codeBefore, node, 'CODE', (tag) => tag + tag), {}, codeOp],
+    [changeFixtureParameter(codeBefore, node, 'CODE', (tag) => tag.replace('MEMO_EDITOR_JAVA', 'TEXT')), {}, codeOp],
+    [codeBefore, {}, { ...codeOp, updates: [{ node: '_missing', code: 'work();' }] }],
+  ]) {
+    const stub = await sparkBridge(t, codeChange, codeAfter, { ...options, baseline });
+    const result = await edit(stub.config, codeSpec(op, true, baseline));
+    assert.deepEqual([result.ok, result.applied, result.step], [false, false, 'preflight']);
+    assert.deepEqual(stub.calls, [`dump ${sparkItem}`]);
+    assert.doesNotMatch(JSON.stringify(result), /CODENOTE_/);
+  }
+});
+
+test('Spark Java CODE sanitizes adverse receipts and rejects collateral readback without retry', async (t) => {
+  const edit = toolMap.get('gui_edit_job_graph').handler;
+  const secret = 'ECHO_TEST_CODE();';
+  for (const receipt of [
+    { ok: false, applied: 'unknown', stage: 'verifyDetachedRepository', lockRelease: 'unverified', error: 'design-uri-changed' },
+    { ok: false, applied: 'unknown', stage: 'verifyDetachedRepository', lockRelease: 'unverified', error: secret,
+      attachmentReason: 'design-resource-missing' },
+    { changes: [{ ...codeChange, updates: [{ ...codeChange.updates[0], code: secret }, ...codeChange.updates.slice(1)] }] },
+    { changes: [{ ...codeChange, updates: [...codeChange.updates].reverse() }] },
+    { changes: [{ ...codeChange, updates: [{ ...codeChange.updates[0], beforeSha256: before }, ...codeChange.updates.slice(1)] }] },
+    { changes: [{ ...codeChange, updates: [{ ...codeChange.updates[0], afterSha256: before }, ...codeChange.updates.slice(1)] }] },
+    { lockRelease: 'unverified', source: secret, attachmentReason: secret },
+  ]) {
+    const stub = await sparkBridge(t, codeChange, codeAfter, { baseline: codeBefore, receipt: { backupId: sparkCodeBackup, ...receipt } });
+    const result = await edit(stub.config, codeSpec());
+    assert.deepEqual([result.ok, result.applied, result.backupId], [false, 'unknown', sparkCodeBackup]);
+    if (receipt.ok === false) assert.equal(result.error, 'Spark tJava CODE save could not be verified');
+    assert.equal(result.reason, receipt.error === 'design-uri-changed' ? 'design-uri-changed' : undefined);
+    assert.equal(result.attachmentReason, receipt.attachmentReason === secret ? undefined : receipt.attachmentReason);
+    assert.doesNotMatch(JSON.stringify(result), /ECHO_TEST_CODE|CODENOTE_/);
+    assert.equal(stub.calls.length, 2);
+  }
+  for (const backupId of [undefined, secret]) {
+    const stub = await sparkBridge(t, codeChange, codeAfter, { baseline: codeBefore, receipt: { backupId } });
+    const result = await edit(stub.config, codeSpec());
+    assert.deepEqual([result.ok, result.applied, result.graphVerified], [false, 'unknown', false]);
+    assert.equal(result.backupId, undefined);
+    assert.doesNotMatch(JSON.stringify(result), /ECHO_TEST_CODE/);
+    assert.equal(stub.calls.length, 2);
+  }
+  const node = codeNodes[0];
+  const badReadbacks = [codeAfter.replace('posY="40"', 'posY="50"'),
+    changeFixtureParameter(codeAfter, node, 'CODE', (tag) => tag.replaceAll('&#xD;', '')),
+    changeFixtureParameter(codeAfter, node, 'CODE', (tag) => tag + tag),
+    changeFixtureParameter(codeAfter, node, 'IMPORT', (tag) => tag.replace('//import', 'import')),
+  ];
+  for (const after of badReadbacks) {
+    const stub = await sparkBridge(t, codeChange, after, { baseline: codeBefore, receipt: { backupId: sparkCodeBackup } });
+    const result = await edit(stub.config, codeSpec());
+    assert.deepEqual([result.ok, result.applied, result.graphVerified, result.step, result.backupId],
+      [false, true, false, 'readback', sparkCodeBackup]);
+    assert.doesNotMatch(JSON.stringify(result), /CODENOTE_/);
+    assert.equal(stub.calls.length, 3);
+  }
+});
+
+test('Spark Java CODE preview and transport never echo an untrusted reply', async (t) => {
+  const edit = toolMap.get('gui_edit_job_graph').handler;
+  const secret = 'ECHO_TEST_CODE();';
+  const preview = await sparkBridge(t, codeChange, codeAfter, { baseline: codeBefore, receipt: { debug: { code: secret }, label: secret } });
+  const success = await edit(preview.config, codeSpec(codeOp, false));
+  assert.equal(success.ok, true, success.error);
+  assert.doesNotMatch(JSON.stringify(success), /ECHO_TEST_CODE/);
+  const unsupported = await sparkBridge(t, codeChange, codeAfter, { baseline: codeBefore, receipt: {
+    ok: false, applied: false, stage: 'plan', reason: 'spark-java-code-unchanged', error: secret, source: secret,
+  } });
+  const refused = await edit(unsupported.config, codeSpec(codeOp, false));
+  assert.equal(refused.reason, 'spark-java-code-unchanged');
+  assert.doesNotMatch(JSON.stringify(refused), /ECHO_TEST_CODE/);
+  const alias = await sparkBridge(t, codeChange, codeAfter, { baseline: codeBefore, receipt: {
+    ok: false, applied: false, stage: 'preflight', error: 'properties-design-resource-alias',
+  } });
+  const aliased = await edit(alias.config, codeSpec(codeOp, false));
+  assert.deepEqual([aliased.stage, aliased.reason, aliased.applied], ['preflight', 'properties-design-resource-alias', false]);
+  const transport = await bridge(t, () => `unexpected ${secret}`, { raw: true });
+  const failed = await edit(transport.config, codeSpec(codeOp, false));
+  assert.deepEqual([failed.ok, failed.applied, failed.step, failed.transport], [false, false, 'edit', true]);
+  assert.doesNotMatch(JSON.stringify(failed), /ECHO_TEST_CODE/);
+  for (const stub of [preview, unsupported, alias, transport]) assert.equal(stub.calls.length, 1);
+});
 
 test('Spark Batch readback rejects non-intermediate, missing, duplicate or wrong-field tJava flags', async (t) => {
   const edit = toolMap.get('gui_edit_job_graph').handler;
@@ -900,4 +1062,29 @@ test('detached Spark Batch fixture: exact Java XMI through Node readback', { ski
       }
     });
   }
+});
+
+const { TALEND_SPARK_CODE_FIXTURES } = process.env;
+test('detached Spark Java CODE fixture: native Unicode and CRLF through Node readback', { skip: !TALEND_SPARK_CODE_FIXTURES }, async (t) => {
+  const read = (suffix) => readFile(path.join(TALEND_SPARK_CODE_FIXTURES, `code-${suffix}`), 'utf8');
+  const [baseline, after, request, diff] = await Promise.all(['before.item', 'after.item', 'request.json', 'diff.json'].map(read));
+  const args = { ...JSON.parse(request), dryRun: false, confirm: true, expectedRevision: hash(baseline) };
+  const change = JSON.parse(diff);
+  assert.ok(args.ops[0].updates.some(({ code }) => code.includes('\r\n') && /[\u{10000}-\u{10ffff}]/u.test(code)));
+  const options = { baseline, item: args.item, receipt: { backupId: sparkCodeBackup } };
+  const edit = toolMap.get('gui_edit_job_graph').handler;
+  const good = await sparkBridge(t, change, after, options);
+  const result = await edit(good.config, args);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.graphVerified, true);
+  assert.deepEqual(result.changes, [change]);
+  assert.equal(result.backupId, sparkCodeBackup);
+  assert.equal(good.calls.length, 3);
+
+  const altered = changeFixtureParameter(after, change.updates[0].node, 'CODE', () => codeParameter('// not the planned code'));
+  const bad = await sparkBridge(t, change, altered, options);
+  const failed = await edit(bad.config, args);
+  assert.deepEqual([failed.ok, failed.applied, failed.graphVerified, failed.step, failed.backupId],
+    [false, true, false, 'readback', sparkCodeBackup]);
+  assert.equal(bad.calls.length, 3);
 });

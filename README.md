@@ -9,7 +9,7 @@ Two parts, both in this repo:
 | `talend-mcp/` | Node.js (>= 20) stdio MCP server. Parses `.item` XML directly, talks to the bridge over loopback, and optionally drives the headless Talend CommandLine engine. |
 | `talend-studio-bridge/` | Eclipse/OSGi plugin (Java 21) that runs **inside** Talend Studio and exposes the live repository model on `127.0.0.1:47531` as newline-delimited JSON. |
 
-Not affiliated with Talend or Qlik. **v0.12.0 (Native Job Designer)** uses one release version for the MCP server and bridge. Live Studio verification was on the previous bridge, `0.11.95`, with Talend Studio Lite 8.0.1 (patch R2026-10) on macOS only. v0.12.0 has not been verified in a running Studio.
+Not affiliated with Talend or Qlik. The MCP server and bridge share one release version. Historical live Studio verification was on bridge `0.11.95` with Talend Studio Lite 8.0.1 (patch R2026-10) on macOS only; it does not cover v0.12.0 or the changes slated for v0.13.0.
 
 ## Why a bridge inside the IDE
 
@@ -58,7 +58,7 @@ printf 'ping\n' | nc -w 5 127.0.0.1 "$port"
 printf 'state\n' | nc -w 5 127.0.0.1 "$port"
 ```
 
-Check for `ok: true` and `version: "0.12.0"` in `ping`, and `workbench: true` in `state`. If these checks fail, see `~/.talend-mcp/bridge.log`. Open the intended project in Studio before verifying repository access.
+Check for `ok: true` and a `version` matching the archive's `VERSION` in `ping`, and `workbench: true` in `state`. If these checks fail, see `~/.talend-mcp/bridge.log`. Open the intended project in Studio before verifying repository access.
 
 ### 2. Register and verify the MCP client
 
@@ -137,12 +137,14 @@ To undo a successful installation, close Studio. Remove the bridge jar at the pr
 | `gui_contexts` / `gui_params` | Contexts and component parameters; distinguishes literals from `context.*` |
 | `gui_apply_changes` | Validate and apply context/parameter changes; `dryRun: true` is the default and only prints the diff |
 | `gui_create_job` | Preview or create one of two native root Job graphs; verify and build without running |
-| `gui_edit_job_graph` | Preview or apply guarded naming and layout edits to a closed Standard or Spark Batch Job; does not build or run |
+| `gui_edit_job_graph` | Preview or apply naming/layout edits to Standard or Spark Batch Jobs, guarded Spark Batch `tJava` edits, or one linear FLOW branch in a Spark Joblet; does not build or run |
+| `gui_routine_read` / `gui_routine_status` | Read custom Java routine source and revision, or inspect cached editor and repository status without returning source |
+| `gui_routine_write` | Preview or replace the source of an existing custom Java routine through Studio; does not compile it |
 | `gui_extract_plan` | Dry-run plan for extracting a subgraph into a joblet: boundary schemas, rewire plan, symbols to rebind by hand (see limitations below) |
 | `gui_extract_subgraph` | Create the joblet, copy the selection with ports, replace it in the source with an instance; refuses on cycles, stale revisions, fragments, incomplete boundaries, or without `confirm: true` |
 | `gui_poms` / `gui_build` | Regenerate POMs / build the job from the live model without running it |
 
-See [Native Job Designer](docs/ARCHITECTURE.md#native-job-designer) for the exact graph shapes, supported operations, and verification limits.
+Spark Batch `tJava` operations include [insertion, Joblet replacement, flag normalization, and `CODE` replacement](docs/ARCHITECTURE.md#edit-a-tjava-in-a-spark-batch-job). See [Native Job Designer](docs/ARCHITECTURE.md#native-job-designer) for graph shapes and save limits, and [Live custom Java routines](docs/ARCHITECTURE.md#live-custom-java-routines) for routine revision and lock behavior.
 
 #### Maven for live Job builds
 
@@ -164,8 +166,8 @@ Creation saves the Job before live readback and packaging. A failed build (inclu
 ## Typical workflow
 
 1. `items_search` → `item_get` / `job_graph` to understand a job offline.
-2. `gui_ping` → `gui_login`; `gui_open` when the change must be validated by Studio.
-3. `gui_apply_changes` with `dryRun: true`, inspect the diff, then apply.
+2. `gui_ping` → `gui_login` → `gui_job_graph` for the live item ID and graph. Close the target editor before editing.
+3. Preview context/parameter changes with `gui_apply_changes` or graph changes with `gui_edit_job_graph`. Inspect the diff, then apply with `dryRun: false`, `confirm: true`, and the matching `expectedRevision` for graph edits.
 4. `gui_extract_plan` → `gui_extract_subgraph` (`dryRun: false`, `confirm: true`) to pull a subgraph into a reusable joblet.
 5. `gui_build` to prove the job still compiles; `engine_export` when a deployable artifact is needed.
 
@@ -174,7 +176,7 @@ Creation saves the Job before live readback and packaging. A failed build (inclu
 - **One Studio instance per workspace.** A second instance on the same workspace can block on `.metadata/.lock`. The bridge runs inside Studio; it is not a separate process.
 - **Never run the headless engine against the workspace the GUI has open.** Use a separate `--engine-data`.
 - Offline writes are blocked on Windows and other platforms except macOS and Linux. On macOS and Linux, they also refuse if `pgrep` detects Studio or the check cannot determine whether Studio is running. Use the live bridge only for operations it supports; not every offline write has a live equivalent.
-- Writes go through Studio's model, so editors must be closed (`gui_close`) for the touched items.
+- Live writes go through Studio's model, so editors must be closed (`gui_close`) for the touched items. After an uncertain save or lock release, inspect the item and lock state before retrying.
 - Some context and parameter views mask values based on names or types. Do not rely on this to redact arbitrary Job data, source code, or build output.
 - Extraction refuses values it cannot rebind (nested schemas crossing a FLOW port, `rdd_*`, `RecordOut_*`, `tSqlRow` views). The plan tells you what to fix by hand; it does not guess.
 
@@ -193,7 +195,7 @@ Creation saves the Job before live readback and packaging. A failed build (inclu
 
 ## Development
 
-From the repository root, run `(cd talend-mcp && npm test)` for the server smoke and graph-tool tests. The port-contract test is separate and needs a compatible Spark joblet dump fixture: in a repository checkout, run `TALEND_MCP_SPARK_JOBLET=/path/to/joblet-dump.json node talend-mcp/test/port-contract.mjs`. See the [release checklist in the source repository](https://github.com/atrevido/talend-studio-mcp/blob/main/AGENTS.md#release-checklist) for local bridge compilation and the native test gate, and [CHANGELOG.md](CHANGELOG.md) for release notes.
+From the repository root, run `(cd talend-mcp && npm test)` for the server smoke, graph-tool, and routine-tool tests. The port-contract test is separate and needs a compatible Spark Joblet dump fixture: in a repository checkout, run `TALEND_MCP_SPARK_JOBLET=/path/to/joblet-dump.json node talend-mcp/test/port-contract.mjs`. See the [release checklist in the source repository](https://github.com/atrevido/talend-studio-mcp/blob/main/AGENTS.md#release-checklist) for local versioning, bridge compilation, and the native test gate, and [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 Bridge protocol: newline-delimited JSON over loopback, one request per line, e.g. `ping`, `items`, `dump <label>`, `apply <json>`, `build <json>`. Replies are single JSON objects.
 

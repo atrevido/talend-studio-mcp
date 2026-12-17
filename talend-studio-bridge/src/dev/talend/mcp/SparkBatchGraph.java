@@ -10,8 +10,11 @@ import static dev.talend.mcp.EditJobGraph.ref;
 import static dev.talend.mcp.McpActivator.param;
 import static dev.talend.mcp.McpActivator.quote;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -51,6 +54,7 @@ final class SparkBatchGraph {
     private static final String FAMILY = "Spark Joblets";
     private static final String COMPONENT = "tJava";
     private static final String NORMALIZE = "normalizeSparkJavaFlags";
+    private static final String SET_CODE = "setSparkJavaCode";
     private static final int FLOW_MAIN_LINE_STYLE = 0; // EConnectionType.FLOW_MAIN's persisted ID.
     private static final List<String> INTERMEDIATE_FLAGS = List.of("START", "SUBTREE_START", "END_OF_FLOW");
     private static final List<String> LAYOUT = List.of("posX", "posY", "offsetLabelX", "offsetLabelY", "sizeX", "sizeY");
@@ -83,6 +87,7 @@ final class SparkBatchGraph {
         var op = Json.map(request.ops().getFirst());
         String kind = string(op.get("op"), "op");
         ProcessType expected = copy(original);
+        if (SET_CODE.equals(kind)) return setCode(expected, op);
         Map<String, NodeType> nodes = new LinkedHashMap<>();
         Set<String> names = new HashSet<>();
         for (Object raw : expected.getNode()) {
@@ -216,6 +221,68 @@ final class SparkBatchGraph {
             outgoing.unsetOutputId();
         }
         return new Plan(expected, diff(kind, id, x, y, from, to, incoming.getLabel(), outputLabel));
+    }
+
+    private static Plan setCode(ProcessType expected, Map<String, Object> op) throws Exception {
+        if (!op.keySet().equals(Set.of("op", "expectedVersion", "updates"))
+                || !(op.get("expectedVersion") instanceof String version) || !version.matches("[0-9]+\\.[0-9]+")
+                || !(op.get("updates") instanceof List<?> updates) || updates.isEmpty() || updates.size() > 64)
+            throw new Refusal("spark-java-code-invalid-request");
+        Map<String, NodeType> nodes = new LinkedHashMap<>();
+        Set<String> names = new HashSet<>();
+        for (Object raw : expected.getNode()) {
+            var node = (NodeType) raw;
+            String id = exactParameter(node, "UNIQUE_NAME", "spark-java-code-target-invalid").getValue();
+            if (!safeCodeId(id) || !names.add(fold(id))) throw new Refusal("spark-java-code-target-invalid");
+            nodes.put(id, node);
+        }
+        var digest = MessageDigest.getInstance("SHA-256");
+        var hex = HexFormat.of();
+        List<String> diffs = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (Object raw : updates) {
+            if (!(raw instanceof Map<?, ?> update) || !update.keySet().equals(Set.of("node", "code")))
+                throw new Refusal("spark-java-code-invalid-request");
+            if (!(update.get("node") instanceof String id) || !safeCodeId(id) || !seen.add(fold(id)))
+                throw new Refusal("spark-java-code-target-invalid");
+            NodeType node = nodes.get(id);
+            if (node == null || !COMPONENT.equals(node.getComponentName()))
+                throw new Refusal("spark-java-code-target-invalid");
+            var code = exactParameter(node, "CODE", "spark-java-code-parameter-invalid");
+            String before = code.getValue();
+            if (!"MEMO_EDITOR_JAVA".equals(code.getField()) || before == null || !xmlText(before))
+                throw new Refusal("spark-java-code-parameter-invalid");
+            if (!(update.get("code") instanceof String after) || !xmlText(after)
+                    || after.codePoints().allMatch(c -> Character.isWhitespace(c) || Character.isSpaceChar(c) || c == 0xfeff))
+                throw new Refusal("spark-java-code-value-invalid");
+            if (before.equals(after)) throw new Refusal("spark-java-code-unchanged");
+            diffs.add("{\"node\":" + quote(id) + ",\"beforeSha256\":"
+                + quote(hex.formatHex(digest.digest(before.getBytes(StandardCharsets.UTF_8)))) + ",\"afterSha256\":"
+                + quote(hex.formatHex(digest.digest(after.getBytes(StandardCharsets.UTF_8)))) + "}");
+            // Only the detached copy is mutable here. Any later refusal leaves the whole pinned design untouched.
+            code.setValue(after);
+        }
+        return new Plan(expected, "{\"op\":\"" + SET_CODE + "\",\"updates\":[" + String.join(",", diffs) + "]}");
+    }
+
+    private static ElementParameterType exactParameter(NodeType node, String name, String reason) {
+        ElementParameterType found = null;
+        for (Object raw : node.getElementParameter()) {
+            var parameter = (ElementParameterType) raw;
+            if (!name.equalsIgnoreCase(parameter.getName())) continue;
+            if (found != null || !name.equals(parameter.getName())) throw new Refusal(reason);
+            found = parameter;
+        }
+        if (found == null) throw new Refusal(reason);
+        return found;
+    }
+
+    private static boolean safeCodeId(String id) { return id != null && id.matches("[A-Za-z0-9_-]{1,128}"); }
+
+    private static boolean xmlText(String value) {
+        // XML 1.0 Char; codePoints() joins valid surrogate pairs and leaves unpaired surrogates out of these ranges.
+        return value.codePoints().allMatch(c -> c == '\t' || c == '\n' || c == '\r'
+            || c >= 0x20 && c <= 0xd7ff || c >= 0xe000 && c <= 0xfffd || c >= 0x10000 && c <= 0x10ffff);
     }
 
     private static Plan normalizeFlags(ProcessType expected, Map<String, Object> op, Map<String, NodeType> nodes,

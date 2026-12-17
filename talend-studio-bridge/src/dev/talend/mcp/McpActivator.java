@@ -1,10 +1,11 @@
 package dev.talend.mcp;
 
-import java.io.BufferedReader;
+import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.InputStreamReader;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -161,15 +162,42 @@ public final class McpActivator implements BundleActivator {
         }
     }
 
+    // Count the actual UTF-8 frame before trim, including leading whitespace and LF/CRLF.
+    static String readCommand(InputStream input) throws IOException {
+        var line = new ByteArrayOutputStream();
+        long bytes = 0;
+        boolean edit = false;
+        for (;;) {
+            int b = input.read();
+            if (b >= 0) bytes++;
+            if (edit && bytes > EditJobGraph.MAX_WIRE_BYTES) throw new IllegalArgumentException("edit-job request is too large");
+            if (b < 0 || b == '\n' || b == '\r') {
+                if (edit && (b < 0 || b == '\r' && (bytes == EditJobGraph.MAX_WIRE_BYTES || input.read() != '\n')))
+                    throw new IllegalArgumentException("invalid edit-job frame");
+                if (b < 0 && bytes == 0) return null;
+                if (edit) return StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(line.toByteArray())).toString().trim();
+                return line.toString(StandardCharsets.UTF_8).trim();
+            }
+            if (line.size() == 0 && b <= ' ') continue;
+            line.write(b);
+            if (line.size() == "editJobGraph ".length())
+                edit = "editJobGraph ".equals(line.toString(StandardCharsets.UTF_8));
+        }
+    }
+
     private static void handle(Socket socket) {
         try (Socket open = socket;
-             BufferedReader in = new BufferedReader(new InputStreamReader(open.getInputStream(), StandardCharsets.UTF_8))) {
-            String line = in.readLine();
-            if (line == null) {
+             var in = new BufferedInputStream(open.getInputStream())) {
+            OutputStream out = open.getOutputStream();
+            String line;
+            try {
+                line = readCommand(in);
+            } catch (IllegalArgumentException | java.nio.charset.CharacterCodingException invalid) {
+                out.write("{\"ok\":false,\"applied\":false,\"error\":\"invalid or oversized bridge frame\"}\n".getBytes(StandardCharsets.UTF_8));
                 return;
             }
-            String response = dispatch(line.trim());
-            OutputStream out = open.getOutputStream();
+            if (line == null) return;
+            String response = dispatch(line);
             out.write((response + "\n").getBytes(StandardCharsets.UTF_8));
             out.flush();
         } catch (Exception failure) {
@@ -3970,7 +3998,7 @@ public final class McpActivator implements BundleActivator {
                 + ",\"label\":" + quote(object.getLabel())
                 + ",\"version\":" + quote(object.getVersion())
                 + ",\"type\":" + quote(item.getClass().getSimpleName())
-                + (item instanceof MapReduceProcessItem ? ",\"sparkJavaFlags\":true" : "")
+                + (item instanceof MapReduceProcessItem ? ",\"sparkJavaFlags\":true,\"sparkJavaCode\":true" : "")
                 + ",\"revision\":" + quote(sha256Hex(xml))
                 + ",\"xml\":" + quote(xml) + "}";
         });

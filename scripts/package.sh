@@ -28,6 +28,7 @@ set -- \
   talend-studio-bridge/test/dev/talend/mcp/OpenSparkEditorTest.java \
   talend-studio-bridge/test/dev/talend/mcp/SparkBatchGraphTest.java \
   talend-studio-bridge/test/dev/talend/mcp/SparkBatchSaveTest.java \
+  talend-studio-bridge/test/dev/talend/mcp/SparkCodeWireTest.java \
   talend-studio-bridge/test/dev/talend/mcp/SparkJobletGraphTest.java \
   talend-studio-bridge/test/dev/talend/mcp/StudioRoutineTest.java \
   talend-studio-bridge/test/dev/talend/mcp/JobGraphTest.java

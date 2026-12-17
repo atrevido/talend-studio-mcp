@@ -8,6 +8,8 @@ import { scan } from './xml.js';
 const name = { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_]{0,62}$' };
 const id = { type: 'string', pattern: '^[A-Za-z0-9_-]{1,128}$' };
 const hash = { type: 'string', pattern: '^[0-9a-f]{64}$' };
+const version = { type: 'string', pattern: '^[0-9]+\\.[0-9]+$' };
+const backupId = { pattern: '^graph-backup-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$' };
 const cell = { type: 'integer', minimum: 0, maximum: 10000, description: 'Absolute cell; cell × grid must be at most 10000 pixels' };
 const object = (properties, required = Object.keys(properties)) => ({
   type: 'object', additionalProperties: false, properties, required,
@@ -25,15 +27,21 @@ const structuralOps = {
   setSchema: op('setSchema', { node: name, schema }),
   connect: op('connect', { from: id, to: id, label: name, connector: { const: 'FLOW' } }),
 };
+const codeUpdate = object({ node: id, code: { type: 'string', minLength: 1 } });
 const sparkBatchOps = {
   insertSparkJava: op('insertSparkJava', { from: id, to: id, label: id, newFlow: name, column: cell, row: cell }),
   replaceSparkJoblet: op('replaceSparkJoblet', { node: id }),
   normalizeSparkJavaFlags: op('normalizeSparkJavaFlags', { node: id }),
+  setSparkJavaCode: op('setSparkJavaCode', {
+    expectedVersion: version,
+    updates: { type: 'array', minItems: 1, maxItems: 64, items: codeUpdate },
+  }),
 };
 const batch = (items) => ({ type: 'array', minItems: 1, maxItems: 64, items: { oneOf: items } });
 const sparkJobletType = 'SparkJobletProcessItemImpl';
 const sparkBatchType = 'MapReduceProcessItemImpl';
 const sparkJavaFlags = ['START', 'SUBTREE_START', 'END_OF_FLOW'];
+const sparkCodeWireLimit = 131_072;
 
 export const editJobGraphSchema = object({
   project: { ...name, description: 'Exact technical name of the current Studio project' },
@@ -60,6 +68,7 @@ const literalType = {
   id_Boolean: (value) => typeof value === 'boolean',
 };
 const projection = /^SELECT +(?:\*|[A-Za-z][A-Za-z0-9_]*(?: *, *[A-Za-z][A-Za-z0-9_]*)*) +FROM +[A-Za-z][A-Za-z0-9_]*$/i;
+const xmlText = (text) => typeof text === 'string' && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ud800-\udfff\ufffe\uffff]/u.test(text);
 
 function validParameters({ component, parameters: params }, columns) {
   const shape = parameters.oneOf.find(({ required }) => Object.hasOwn(params ?? {}, required[0]));
@@ -252,6 +261,13 @@ function verifyEdits(graph, { ops, grid }) {
 
 function validSparkBatchOp(edit, maxCell) {
   if (!validFields(edit, sparkBatchOps[edit.op])) return false;
+  if (edit.op === 'setSparkJavaCode') {
+    const { expectedVersion, updates } = edit;
+    return matches(expectedVersion, version) && Array.isArray(updates) && inRange(updates.length, 1, 64)
+      && Array.from(updates).every((update) => validFields(update, codeUpdate) && matches(update.node, id)
+        && xmlText(update.code) && !!update.code.trim())
+      && new Set(updates.map(({ node }) => node.toLowerCase())).size === updates.length;
+  }
   if (edit.op !== 'insertSparkJava') return matches(edit.node, id);
   return [edit.from, edit.to, edit.label].every((value) => matches(value, id))
     && edit.from !== edit.to && matches(edit.newFlow, name) && edit.newFlow.toLowerCase() !== edit.label.toLowerCase()
@@ -388,6 +404,102 @@ function planSparkBatch(graph, edit, grid) {
   return { removed: index, incoming, outgoing, columns, change };
 }
 
+const sha256 = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
+const codeChangeShape = op('setSparkJavaCode', { updates: {} });
+const codeHashChange = object({ node: id, beforeSha256: hash, afterSha256: hash });
+
+function withNodeValues(node, values) {
+  const parameterValues = Object.assign(Object.create(null), node.parameterValues);
+  for (const [key, value] of Object.entries(values)) parameterValues[key] = [value];
+  return { ...node, parameters: { ...node.parameters, ...values }, parameterValues };
+}
+
+function planSparkJavaCode(graph, edit) {
+  const nodes = [...graph.nodes];
+  const updates = edit.updates.map(({ node: id, code }) => {
+    const index = oneIndex(nodes, (node) => node.id?.toLowerCase() === id.toLowerCase(), 'missing or ambiguous Spark tJava node');
+    const node = nodes[index];
+    if (node.id !== id || node.port !== null || node.component !== 'tJava'
+      || node.parameterValues.UNIQUE_NAME?.length !== 1 || hasCaseAlias(node.parameterValues, 'UNIQUE_NAME')) {
+      throw new Error('CODE target is not an exact Spark tJava node');
+    }
+    const values = node.parameterValues.CODE;
+    if (values?.length !== 1 || !xmlText(values[0]) || node.parameterFields.CODE !== 'MEMO_EDITOR_JAVA'
+      || hasCaseAlias(node.parameterValues, 'CODE')) {
+      throw new Error('expected exactly one native CODE parameter on each Spark tJava');
+    }
+    if (values[0] === code) throw new Error('Spark tJava CODE is unchanged');
+    nodes[index] = withNodeValues(node, { CODE: code });
+    return { node: id, beforeSha256: sha256(values[0]), afterSha256: sha256(code) };
+  });
+  return { expected: { ...graph, nodes }, change: { op: edit.op, updates } };
+}
+
+function sparkCodeChange(changes, edit, expected) {
+  const change = Array.isArray(changes) && changes.length === 1 ? changes[0] : null;
+  if (!validFields(change, codeChangeShape) || change.op !== edit.op || !Array.isArray(change.updates)
+    || change.updates.length !== edit.updates.length
+    || !edit.updates.every(({ node, code }, index) => {
+      const update = change.updates[index];
+      return validFields(update, codeHashChange) && update.node === node && matches(update.beforeSha256, hash)
+        && update.afterSha256 === sha256(code) && update.beforeSha256 !== update.afterSha256;
+    }) || (expected && !isDeepStrictEqual(change, expected))) {
+    throw new Error('invalid Spark tJava CODE change acknowledgement');
+  }
+  return change;
+}
+
+const codeReasons = new Set([
+  'spark-java-code-invalid-request', 'spark-java-code-target-invalid', 'spark-java-code-parameter-invalid',
+  'spark-java-code-value-invalid', 'spark-java-code-unchanged',
+]);
+const codeStages = new Set([
+  'validate', 'preflight', 'plan', 'lock', 'verifyBaseline', 'mutate', 'preSave', 'backup', 'save', 'verifyLive',
+  'verifyDetached', 'verifyPersisted', 'afterSave', 'verifyDetachedRepository', 'verifyRepository', 'releaseLock',
+]);
+const attachmentReasons = new Set([
+  'item-resource-missing', 'properties-resource-missing', 'design-resource-missing',
+  'properties-resource-set-missing', 'design-resource-set-missing', 'resource-set-mismatch',
+]);
+const codeErrorReasons = new Set([
+  ...attachmentReasons,
+  'post-save-model-handles-changed', 'post-save-detached-identity-changed', 'post-save-detached-resource-uri-changed',
+  'post-save-detached-properties-attachment-changed', 'post-save-detached-design-attachment-changed',
+  'spark-batch-version-mismatch', 'post-save-attachment-handles-changed', 'post-save-live-graph-mismatch',
+  'property-missing', 'property-item-resource-mismatch', 'properties-design-resource-alias',
+  'properties-uri-missing', 'design-uri-missing', 'property-id-missing', 'property-label-missing', 'property-version-missing',
+  'repository-id-changed', 'repository-label-changed', 'repository-version-changed', 'repository-item-path-changed',
+  'properties-uri-changed', 'design-uri-changed',
+]);
+
+// CODE is user-supplied. Never echo arbitrary bridge fields, labels or errors on this path.
+function codeReceipt(reply, spec) {
+  const reason = codeReasons.has(reply?.reason) ? reply.reason
+    : reply?.ok === false && codeErrorReasons.has(reply.error) ? reply.error : undefined;
+  return {
+    ...(reply?.id === spec.item ? { id: reply.id } : {}),
+    ...(reply?.version === spec.ops[0].expectedVersion ? { version: reply.version } : {}),
+    ...(reply?.type === sparkBatchType ? { type: reply.type } : {}),
+    ...(matches(reply?.revision, hash) ? { revision: reply.revision } : {}),
+    ...(matches(reply?.previousRevision, hash) ? { previousRevision: reply.previousRevision } : {}),
+    ...(matches(reply?.backupId, backupId) ? { backupId: reply.backupId } : {}),
+    ...(['verified', 'unverified'].includes(reply?.lockRelease) ? { lockRelease: reply.lockRelease } : {}),
+    ...(reply?.rollback === 'unverified' ? { rollback: reply.rollback } : {}),
+    ...(codeStages.has(reply?.stage) ? { stage: reply.stage } : {}),
+    ...(reason ? { reason } : {}),
+    ...(attachmentReasons.has(reply?.attachmentReason) ? { attachmentReason: reply.attachmentReason } : {}),
+  };
+}
+
+async function graphRequest(config, line, codeEdit) {
+  try {
+    return await guiRequest(config, line, 120_000);
+  } catch (error) {
+    if (!codeEdit) throw error;
+    throw new Error('Studio bridge did not return a graph-edit response');
+  }
+}
+
 const sparkChangeShape = object({ op: {}, node: {}, x: {}, y: {}, from: {}, to: {}, inputLabel: {}, outputLabel: {} });
 
 function sparkBatchChange(changes, edit, grid, expected) {
@@ -424,13 +536,7 @@ function verifySparkBatch(before, after, plan, nodeId) {
   if (plan.normalized !== undefined) {
     const original = before.nodes[plan.normalized];
     const nodes = [...before.nodes];
-    const parameters = { ...original.parameters };
-    const parameterValues = Object.assign(Object.create(null), original.parameterValues);
-    for (const flag of sparkJavaFlags) {
-      parameters[flag] = 'false';
-      parameterValues[flag] = ['false'];
-    }
-    nodes[plan.normalized] = { ...original, parameters, parameterValues };
+    nodes[plan.normalized] = withNodeValues(original, Object.fromEntries(sparkJavaFlags.map((flag) => [flag, 'false'])));
     if (after.nodes[plan.normalized]?.id !== nodeId) throw new Error('normalized tJava identity differs on readback');
     verifySparkJavaFlags(after.nodes[plan.normalized]);
     if (!isDeepStrictEqual({ ...before, nodes }, after)) {
@@ -493,6 +599,7 @@ export async function editJobGraph(config, args) {
   if (!Number.isInteger(grid) || grid < 1 || grid > 400) return refuse('grid must be an integer in [1, 400]');
   const maxCell = Math.floor(cell.maximum / grid);
   const sparkEdit = args.ops.find((edit) => typeof edit?.op === 'string' && Object.hasOwn(sparkBatchOps, edit.op));
+  const codeEdit = sparkEdit?.op === 'setSparkJavaCode';
   let schemas;
   if (sparkEdit) {
     if (args.ops.length !== 1 || !validSparkBatchOp(sparkEdit, maxCell)) {
@@ -510,38 +617,50 @@ export async function editJobGraph(config, args) {
   }
   const spec = { ...args, dryRun, confirm: args.confirm === true, grid };
   const payload = JSON.stringify(spec);
-  if (payload.length > 32_000) return refuse('edit-job request is too large');
+  const command = `editJobGraph ${payload}`;
+  if (codeEdit ? Buffer.byteLength(`${command}\n`, 'utf8') > sparkCodeWireLimit : payload.length > 32_000) {
+    return refuse('edit-job request is too large');
+  }
   let baseline, beforeGraph, plan;
   if (sparkEdit && !dryRun) {
     try {
-      baseline = await guiRequest(config, `dump ${spec.item}`, 120_000);
+      baseline = await graphRequest(config, `dump ${spec.item}`, codeEdit);
       if (baseline?.ok !== true || baseline.id !== spec.item || baseline.type !== sparkBatchType
         || typeof baseline.version !== 'string' || !baseline.version || typeof baseline.label !== 'string'
         || baseline.revision !== spec.expectedRevision || typeof baseline.xml !== 'string'
         || createHash('sha256').update(baseline.xml, 'utf8').digest('hex') !== baseline.revision) {
         throw new Error('pinned Spark Batch identity or revision could not be verified');
       }
-      if (baseline.sparkJavaFlags !== true) throw new Error('Spark Batch tJava writes require a Studio bridge with Spark tJava flag support');
+      if (codeEdit) {
+        if (baseline.sparkJavaCode !== true) throw new Error('Studio Bridge does not support Spark tJava CODE writes');
+        if (baseline.version !== sparkEdit.expectedVersion) throw new Error('Spark Batch target version differs from expectedVersion');
+      } else if (baseline.sparkJavaFlags !== true) {
+        throw new Error('Spark Batch tJava writes require a Studio bridge with Spark tJava flag support');
+      }
       beforeGraph = parseSparkBatch(baseline.xml);
-      plan = planSparkBatch(beforeGraph, sparkEdit, grid);
+      plan = codeEdit ? planSparkJavaCode(beforeGraph, sparkEdit) : planSparkBatch(beforeGraph, sparkEdit, grid);
     } catch (error) {
       return { ok: false, dryRun, applied: false, step: 'preflight', error: error.message };
     }
   }
   let edited;
   try {
-    edited = await guiRequest(config, `editJobGraph ${payload}`, 120_000);
+    edited = await graphRequest(config, command, codeEdit);
   } catch (error) {
     return { ok: false, dryRun, applied: dryRun ? false : 'unknown', step: 'edit', transport: true, error: error.message };
   }
   if (edited?.ok !== true) {
-    return { ...edited, ok: false, dryRun,
-      applied: dryRun || edited?.applied === false ? false : !sparkEdit && edited?.applied === true ? true : 'unknown',
-      step: 'edit', error: edited?.error ?? 'invalid edit response' };
+    const applied = dryRun || edited?.applied === false ? false : !sparkEdit && edited?.applied === true ? true : 'unknown';
+    const error = codeEdit
+      ? (applied === 'unknown' ? 'Spark tJava CODE save could not be verified' : 'Studio refused the Spark tJava CODE edit')
+      : edited?.error ?? 'invalid edit response';
+    return { ...(codeEdit ? codeReceipt(edited, spec) : edited), ok: false, dryRun,
+      applied, step: 'edit', error };
   }
   const targetType = sparkEdit ? sparkBatchType : schemas ? sparkJobletType : null;
   const validTarget = !targetType || (edited.type === targetType && edited.id === spec.item
-    && typeof edited.version === 'string' && edited.version.length > 0);
+    && typeof edited.version === 'string' && edited.version.length > 0 && (!codeEdit || edited.version === sparkEdit.expectedVersion));
+  const publicReceipt = codeEdit ? codeReceipt(edited, spec) : edited;
   if (dryRun) {
     if (edited.dryRun !== true || edited.applied !== false || !matches(edited.revision, hash) || !validTarget
       || (targetType && spec.expectedRevision !== undefined && edited.revision !== spec.expectedRevision)) {
@@ -549,6 +668,9 @@ export async function editJobGraph(config, args) {
     }
     if (sparkEdit) {
       try {
+        if (codeEdit) {
+          return { ...publicReceipt, ok: true, dryRun, applied: false, changes: [sparkCodeChange(edited.changes, sparkEdit)] };
+        }
         sparkBatchChange(edited.changes, sparkEdit, grid);
       } catch (error) {
         return { ok: false, dryRun, applied: false, step: 'edit', error: error.message };
@@ -556,23 +678,26 @@ export async function editJobGraph(config, args) {
     }
     return edited;
   }
-  const partial = { ...edited, graphVerified: false };
+  const partial = { ...publicReceipt, ...(codeEdit ? { dryRun } : {}), graphVerified: false };
   let sparkAcknowledged = false;
   try {
     if (edited.dryRun !== false || typeof edited.applied !== 'boolean' || edited.id !== spec.item
       || edited.previousRevision !== spec.expectedRevision || !matches(edited.revision, hash) || !validTarget
       || (sparkEdit && (!edited.applied || edited.lockRelease !== 'verified' || edited.revision === baseline.revision
-        || edited.version !== baseline.version || edited.label !== baseline.label))) {
+        || edited.version !== baseline.version || edited.label !== baseline.label))
+      || (codeEdit && !publicReceipt.backupId)) {
       throw new Error('bridge did not return the expected edit receipt');
     }
-    const generated = sparkEdit ? sparkBatchChange(edited.changes, sparkEdit, grid, plan.change) : null;
+    let generated;
+    if (codeEdit) partial.changes = [sparkCodeChange(edited.changes, sparkEdit, plan.change)];
+    else if (sparkEdit) generated = sparkBatchChange(edited.changes, sparkEdit, grid, plan.change);
     if (sparkEdit) {
-      if (plan.normalized === undefined && sparkNameTaken(beforeGraph, generated)) {
+      if (generated && plan.normalized === undefined && sparkNameTaken(beforeGraph, generated)) {
         throw new Error('generated tJava identity is already in use');
       }
       sparkAcknowledged = true;
     }
-    const live = await guiRequest(config, `dump ${spec.item}`, 120_000);
+    const live = await graphRequest(config, `dump ${spec.item}`, codeEdit);
     if (live?.ok !== true || live.id !== spec.item || live.version !== edited.version || live.type !== edited.type
       || live.revision !== edited.revision || typeof live.xml !== 'string'
       || createHash('sha256').update(live.xml, 'utf8').digest('hex') !== edited.revision) {
@@ -580,7 +705,12 @@ export async function editJobGraph(config, args) {
     }
     if (sparkEdit) {
       if (live.label !== baseline.label) throw new Error('edited Spark Batch label differs on readback');
-      verifySparkBatch(beforeGraph, parseSparkBatch(live.xml), plan, generated);
+      const after = parseSparkBatch(live.xml);
+      if (codeEdit) {
+        if (!isDeepStrictEqual(plan.expected, after)) throw new Error('Spark tJava CODE or other graph data differs on readback');
+        return { ...partial, ok: true, applied: true, graphVerified: true, graphVerificationSource: 'liveStudioModel' };
+      }
+      verifySparkBatch(beforeGraph, after, plan, generated);
     } else if (schemas) verifyStructure(live.xml, spec, schemas);
     else verifyEdits(parseGraph(live.xml), spec);
     return { ...edited, graphVerified: true, graphVerificationSource: 'liveStudioModel' };

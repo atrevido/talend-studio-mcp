@@ -6,12 +6,15 @@ import static org.talend.commons.runtime.model.repository.ERepositoryStatus.DEFA
 import static org.talend.commons.runtime.model.repository.ERepositoryStatus.LOCK_BY_USER;
 
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -63,7 +66,10 @@ public final class SparkBatchSaveTest {
 
     private enum SaveFault {
         NONE, DETACH_PROPERTY, DETACH_DESIGN, DETACH_WRONG_STAMP, DETACH_WRONG_DISK, DETACH_WRONG_ID,
-        DETACH_STAMP_DRIFT_ON_RELOAD, DETACH_STALE_RELOAD, DETACH_CHANGED_OLD_GRAPH, ATTACHED_CHANGED_GRAPH
+        DETACH_STAMP_DRIFT_ON_RELOAD, DETACH_STALE_RELOAD, DETACH_CHANGED_OLD_GRAPH, ATTACHED_CHANGED_GRAPH,
+        RESOURCE_SET_PROPERTY_MISSING, RESOURCE_SET_DESIGN_MISSING, RESOURCE_SET_NATIVE_TRANSFER,
+        RESOURCE_SET_TRANSFER_WRONG_URI, RESOURCE_SET_TRANSFER_WRONG_STAMP, RESOURCE_SET_TRANSFER_WRONG_GRAPH,
+        RESOURCE_SET_NATIVE_SCREENSHOT_CHANGE, REBOUND_PROPERTY, REBOUND_DESIGN, URI_MISSING, URI_DRIFT
     }
 
     public static void main(String[] args) throws Exception {
@@ -79,6 +85,7 @@ public final class SparkBatchSaveTest {
         success(new Fixture(root.resolve("local"), false, false));
         success(new Fixture(root.resolve("remote"), true, true));
         detachRecovery(root.resolve("detach-recovery"));
+        resourceSetRecovery(root.resolve("resource-set-recovery"));
 
         var stale = new Fixture(root.resolve("stale"), false, false);
         stale.replacePersistedX(99);
@@ -217,7 +224,7 @@ public final class SparkBatchSaveTest {
 
     private static void detachRecovery(Path root) throws Exception {
         for (SaveFault fault : SaveFault.values()) {
-            if (fault == SaveFault.NONE) continue;
+            if (!fault.name().startsWith("DETACH_") && fault != SaveFault.ATTACHED_CHANGED_GRAPH) continue;
             var fixture = new Fixture(root.resolve(fault.name()), true, false);
             String pin = fixture.pin();
             fixture.saveFault = fault;
@@ -246,6 +253,50 @@ public final class SparkBatchSaveTest {
             }
         }
         System.out.println("PASS: verified property/design detach; no unlock for changed stamp, graph, identity, or stale reload");
+    }
+
+    private static void resourceSetRecovery(Path root) throws Exception {
+        for (SaveFault fault : SaveFault.values()) {
+            if (!(fault.name().startsWith("RESOURCE_SET_") || fault.name().startsWith("REBOUND_") || fault.name().startsWith("URI_"))) continue;
+            var fixture = new Fixture(root.resolve(fault.name()), true, false);
+            fixture.saveFault = fault;
+            var receipt = fixture.apply(fixture.pin());
+            boolean accepted = fault == SaveFault.RESOURCE_SET_PROPERTY_MISSING || fault == SaveFault.RESOURCE_SET_DESIGN_MISSING
+                || fault == SaveFault.RESOURCE_SET_NATIVE_TRANSFER;
+            String attachment = switch (fault) {
+                case RESOURCE_SET_PROPERTY_MISSING -> "properties-resource-set-missing";
+                case RESOURCE_SET_DESIGN_MISSING -> "design-resource-set-missing";
+                case REBOUND_PROPERTY, REBOUND_DESIGN, URI_MISSING, URI_DRIFT -> null;
+                default -> "resource-set-mismatch";
+            };
+            equal(receipt.get("attachmentReason"), attachment);
+            equal(receipt.get("ok"), accepted);
+            equal(receipt.get("applied"), accepted ? true : "unknown");
+            equal(receipt.get("stage"), accepted ? null : attachment == null ? "verifyLive" : "verifyDetached");
+            equal(receipt.get("lockRelease"), accepted ? "verified" : "unverified");
+            equal(fixture.effects, accepted ? List.of("lock", "save", "reload", "unlock", "reload") : List.of("lock", "save"));
+            equal(fixture.readPersisted().getNode().size(), 3);
+            if (accepted) {
+                equal(SparkBatchSave.sameDesign(fixture.item().getProcess(), fixture.readPersisted()), true);
+                equal(receipt.get("revision"), modelRevision(fixture.item()));
+            } else {
+                String error = switch (fault) {
+                    case REBOUND_PROPERTY -> "properties-resource-missing";
+                    case REBOUND_DESIGN -> "design-resource-missing";
+                    case URI_MISSING -> "design-uri-missing";
+                    case URI_DRIFT -> "design-uri-changed";
+                    case RESOURCE_SET_TRANSFER_WRONG_URI -> "post-save-detached-design-attachment-changed";
+                    case RESOURCE_SET_TRANSFER_WRONG_STAMP -> "original Spark Batch lock could not be proven on the fresh target";
+                    case RESOURCE_SET_TRANSFER_WRONG_GRAPH -> "fresh detached Spark Batch graph does not match the plan";
+                    case RESOURCE_SET_NATIVE_SCREENSHOT_CHANGE -> "live Spark Batch graph changed during detachment";
+                    default -> throw new AssertionError(fault);
+                };
+                equal(receipt.get("error"), error);
+                equal(receipt.toString().contains(fixture.designPath.toString()), false);
+            }
+            fixture.checkBackup(receipt);
+        }
+        System.out.println("PASS: missing/split ResourceSet recovered only with stable handles, URI, graph and original stamp; drift/screenshot refuse");
     }
 
     private static void backupRefused(Fixture fixture) throws Exception {
@@ -321,6 +372,120 @@ public final class SparkBatchSaveTest {
             }
         }
         System.out.println("PASS: insert/replace/normalize CHECK flags on disk and reload; all six persisted flag corruptions refused");
+        codeUpdates(root.resolve("code"), artifacts, nativePlan);
+    }
+
+    private static void codeUpdates(Path root, Path artifacts, SparkBatchSave.Planner nativePlan) throws Exception {
+        var vendorBefore = readGraph(artifacts.resolve("code-before.item"));
+        var vendorExpected = readGraph(artifacts.resolve("code-after.item"));
+        var vendorDiff = Json.parse(Files.readString(artifacts.resolve("code-diff.json")));
+        String vendorRequest = Files.readString(artifacts.resolve("code-request.json")).strip()
+            .replace("\"project\":\"TEST\"", "\"project\":\"" + PROJECT + "\"")
+            .replace("\"item\":\"_spark\"", "\"item\":\"" + ID + "\"");
+        var vendor = new Fixture(root.resolve("two"), true, true, vendorBefore);
+        var proposed = vendor.run(vendorRequest, nativePlan);
+        equal(proposed.get("ok"), true);
+        equal(proposed.get("changes"), List.of(vendorDiff));
+        equal(vendor.effects, List.of());
+        var saved = vendor.run(confirm(vendorRequest, (String) proposed.get("revision")), nativePlan);
+        equal(saved.get("ok"), true);
+        equal(saved.get("changes"), proposed.get("changes"));
+        equal(SparkBatchSave.sameDesign(vendorExpected, vendor.readPersisted()), true);
+        equal(SparkBatchSave.sameDesign(vendorExpected, vendor.item().getProcess()), true);
+        equal(vendor.effects, List.of("lock", "save", "reload", "unlock", "reload"));
+        vendor.checkBackup(saved);
+
+        var fixture = new Fixture(root.resolve("seven"), true, true, javaJobs(7));
+        var desired = new java.util.LinkedHashMap<String, String>();
+        String fragment = "// synthetic CODE marker for one-save batch\n";
+        for (int i = 1; i <= 7; i++) desired.put("tJava_" + i, fragment.repeat(185) + "// node " + i);
+        String request = codeRequest(desired, "0.1");
+        equal(request.getBytes(StandardCharsets.UTF_8).length >= 54 * 1024, true);
+        equal(request.getBytes(StandardCharsets.UTF_8).length < 128 * 1024, true);
+        var before = fixture.readPersisted();
+        var preview = fixture.run(request, nativePlan);
+        equal(preview.get("ok"), true);
+        var diff = Json.map(Json.list(preview.get("changes")).getFirst());
+        equal(diff.get("op"), "setSparkJavaCode");
+        var updates = Json.list(diff.get("updates"));
+        equal(updates.size(), 7);
+        for (Object value : updates) {
+            var change = Json.map(value);
+            String id = (String) change.get("node");
+            equal(change.get("beforeSha256"), sha(code(node(before, id))));
+            equal(change.get("afterSha256"), sha(desired.get(id)));
+        }
+        equal(preview.toString().contains(fragment.strip()), false);
+        equal(fixture.effects, List.of());
+        var wrongVersion = fixture.run(codeRequest(desired, "0.2"), nativePlan);
+        equal(wrongVersion.get("error"), "spark-batch-version-mismatch");
+        equal(fixture.effects, List.of());
+        var stale = fixture.run(confirm(request, "0".repeat(64)), nativePlan);
+        equal(stale.get("applied"), false);
+        equal(fixture.effects, List.of());
+        fixture.saveFault = SaveFault.RESOURCE_SET_NATIVE_TRANSFER;
+        var applied = fixture.run(confirm(request, (String) preview.get("revision")), nativePlan);
+        equal(applied.get("ok"), true);
+        equal(applied.get("changes"), preview.get("changes"));
+        equal(applied.toString().contains(fragment.strip()), false);
+        equal(fixture.effects, List.of("lock", "save", "reload", "unlock", "reload"));
+        fixture.checkBackup(applied);
+        var expected = SparkBatchSave.copy(before);
+        desired.forEach((id, text) -> EditJobGraph.parameter(node(expected, id).getElementParameter(), "CODE").setValue(text));
+        equal(SparkBatchSave.sameDesign(expected, fixture.readPersisted()), true);
+        equal(SparkBatchSave.sameDesign(expected, fixture.item().getProcess()), true);
+        var mismatch = new Fixture(root.resolve("plan-moved-node"), true, true, before);
+        var badPlan = mismatch.run(confirm(request, modelRevision(mismatch.item())), (process, op) -> {
+            var real = nativePlan.plan(process, op);
+            node(real.expected(), "tJava_1").setPosX(999);
+            return real;
+        });
+        equal(badPlan.get("applied"), false);
+        equal(badPlan.get("stage"), "mutate");
+        equal(mismatch.effects, List.of("lock", "reload", "unlock", "reload"));
+        equal(SparkBatchSave.sameDesign(before, mismatch.readPersisted()), true);
+        equal(SparkBatchSave.sameDesign(before, mismatch.item().getProcess()), true);
+
+        var competing = new Fixture(root.resolve("competing-lock"), true, true, before);
+        competing.lockRefused = true;
+        var refused = competing.run(confirm(request, modelRevision(competing.item())), nativePlan);
+        equal(refused.get("applied"), false);
+        equal(refused.containsKey("lockRelease"), false);
+        equal(competing.effects, List.of("lock"));
+        equal(SparkBatchSave.sameDesign(before, competing.readPersisted()), true);
+
+        var corruption = new Fixture(root.resolve("corrupted"), true, true, before);
+        corruption.corruptCodeNode = "tJava_7";
+        var bad = corruption.run(confirm(request, modelRevision(corruption.item())), nativePlan);
+        equal(bad.get("applied"), "unknown");
+        equal(bad.get("stage"), "verifyPersisted");
+        equal(corruption.effects, List.of("lock", "save", "reload", "unlock", "reload"));
+        equal(code(node(corruption.readPersisted(), "tJava_7")), "// synthetic undesired write");
+        corruption.checkBackup(bad);
+        System.out.println("PASS: seven CODE updates >54KiB, hashed receipts, one save through attached/reloaded graph, fail-closed guards");
+    }
+
+    private static ProcessType javaJobs(int n) {
+        var graph = initial(false);
+        for (int i = 1; i <= n; i++) {
+            var java = javaTemplate("tJava_" + i, 20 * i, 50);
+            graph.getNode().add(java);
+        }
+        return graph;
+    }
+
+    private static String codeRequest(Map<String, String> desired, String version) {
+        return payload("{\"op\":\"setSparkJavaCode\",\"expectedVersion\":" + quote(version) + ",\"updates\":["
+            + String.join(",", desired.entrySet().stream().map(entry -> "{\"node\":" + quote(entry.getKey())
+                + ",\"code\":" + quote(entry.getValue()) + "}").toList()) + "]}", null);
+    }
+
+    private static String code(NodeType node) {
+        return EditJobGraph.parameter(node.getElementParameter(), "CODE").getValue();
+    }
+
+    private static String sha(String text) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
     }
 
     private static void checkIntermediateFlags(ProcessType graph, Object name) {
@@ -635,6 +800,7 @@ public final class SparkBatchSaveTest {
         Date time;
         byte[] originalDesignBytes, lockedPropsBytes;
         String corruptTMap;
+        String corruptCodeNode;
         String corruptJavaFlag;
         String flagToCorrupt;
         SaveFault saveFault = SaveFault.NONE;
@@ -737,6 +903,11 @@ public final class SparkBatchSaveTest {
                             .setExpression("\"wrong expression\"");
                         writeGraph(disk);
                     }
+                    if (corruptCodeNode != null) {
+                        var disk = readPersisted();
+                        EditJobGraph.parameter(node(disk, corruptCodeNode).getElementParameter(), "CODE").setValue("// synthetic undesired write");
+                        writeGraph(disk);
+                    }
                     if (corruptJavaFlag != null) {
                         var disk = readPersisted();
                         EditJobGraph.parameter(node(disk, corruptJavaFlag).getElementParameter(), flagToCorrupt).setValue("true");
@@ -757,6 +928,30 @@ public final class SparkBatchSaveTest {
                             prior.getProperty().eResource().getContents().remove(prior.getProperty());
                         }
                     }
+                    if (saveFault.name().startsWith("RESOURCE_SET_")) {
+                        var prior = item();
+                        Resource props = prior.getProperty().eResource();
+                        var process = prior.getProcess();
+                        Resource design = process.eResource();
+                        if (saveFault == SaveFault.RESOURCE_SET_PROPERTY_MISSING) {
+                            props.getResourceSet().getResources().remove(props);
+                        } else if (saveFault == SaveFault.RESOURCE_SET_DESIGN_MISSING) {
+                            design.getResourceSet().getResources().remove(design);
+                        } else {
+                            Resource newDesign = resource(resources(), saveFault == SaveFault.RESOURCE_SET_TRANSFER_WRONG_URI
+                                ? designPath.resolveSibling("wrong.item") : designPath);
+                            newDesign.getContents().add(process); // native handler reparents the very same ProcessType
+                            if (saveFault == SaveFault.RESOURCE_SET_NATIVE_SCREENSHOT_CHANGE) process.setScreenshot(null);
+                            if (saveFault == SaveFault.RESOURCE_SET_TRANSFER_WRONG_STAMP) time = new Date(time.getTime() + 1000);
+                            if (saveFault == SaveFault.RESOURCE_SET_TRANSFER_WRONG_GRAPH) replacePersistedX(99);
+                        }
+                        visible = property(readPersisted());
+                    }
+                    if (saveFault == SaveFault.REBOUND_PROPERTY) item().setProperty(PROPS.createProperty());
+                    if (saveFault == SaveFault.REBOUND_DESIGN) item().setProcess(EMF.createProcessType());
+                    if (saveFault == SaveFault.URI_MISSING) item().getProcess().eResource().setURI(null);
+                    if (saveFault == SaveFault.URI_DRIFT) item().getProcess().eResource().setURI(
+                        URI.createFileURI(designPath.resolveSibling("wrong.item").toString()));
                     if (throwAfterSave) throw new IllegalStateException("native save threw after write");
                     yield null;
                 }

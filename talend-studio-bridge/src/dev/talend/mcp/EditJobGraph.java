@@ -4,6 +4,7 @@ import static dev.talend.mcp.CreateJobGraph.*;
 import static dev.talend.mcp.McpActivator.param;
 import static dev.talend.mcp.McpActivator.quote;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -34,7 +35,10 @@ final class EditJobGraph {
         "true|false|null|[-+]?[0-9]+(?:\\.[0-9]+)?[lLfFdD]?|\"(?:[^\"\\\\\\r\\n]|\\\\[btnfr\"\\\\])*\"");
     private static final Pattern GLOBAL_MAP = Pattern.compile("(?i)\\b(?:globalMap|getGlobalMap|globalMapGet)\\b");
     private static final Set<String> STRUCTURAL = Set.of("addNode", "setSchema", "connect");
-    private static final Set<String> SPARK_BATCH = Set.of("insertSparkJava", "replaceSparkJoblet", "normalizeSparkJavaFlags");
+    private static final String CODE_BATCH = "setSparkJavaCode";
+    private static final Set<String> SPARK_BATCH = Set.of("insertSparkJava", "replaceSparkJoblet", "normalizeSparkJavaFlags", CODE_BATCH);
+    static final int MAX_WIRE_BYTES = 128 * 1024;
+    private static final int CODE_PAYLOAD_BYTES = MAX_WIRE_BYTES - "editJobGraph \n".length();
 
     record Request(String project, String id, String expectedRevision, int grid, boolean dryRun, boolean structural,
             List<Object> ops) {
@@ -108,8 +112,16 @@ final class EditJobGraph {
     }
 
     static Request parse(String payload) {
-        require(payload.length() <= 32_000, "edit-job request is too large");
-        var args = Json.map(Json.parse(payload));
+        require(payload.length() <= CODE_PAYLOAD_BYTES && payload.getBytes(StandardCharsets.UTF_8).length <= CODE_PAYLOAD_BYTES,
+            "edit-job request is too large");
+        Object parsed;
+        try {
+            parsed = Json.parse(payload);
+        } catch (RuntimeException invalid) {
+            throw new IllegalArgumentException("invalid graph edit JSON");
+        }
+        require(parsed instanceof Map<?, ?>, "graph edit must be an object");
+        var args = Json.map(parsed);
         fields(args, "graph edit", "project", "item", "expectedRevision", "grid", "dryRun", "confirm", "ops");
         String project = identifier(args.get("project"), "project");
         String id = ref(args.get("item"), "item ID");
@@ -123,8 +135,12 @@ final class EditJobGraph {
         }
         require(dryRun || revision != null, "expectedRevision is required for apply");
         int grid = args.containsKey("grid") ? integer(args.get("grid"), 1, 400, "grid") : 10;
+        require(args.get("ops") instanceof List<?>, "graph operations must be an array");
         var ops = Json.list(args.get("ops"));
         require(!ops.isEmpty() && ops.size() <= 64, "expected 1–64 graph operations");
+        require(ops.stream().allMatch(Map.class::isInstance), "graph operations must be objects");
+        require(payload.length() <= 32_000 || (ops.size() == 1 && CODE_BATCH.equals(Json.map(ops.getFirst()).get("op"))),
+            "edit-job request is too large");
         boolean structural = false;
         boolean ordinary = false;
         boolean sparkBatch = false;
