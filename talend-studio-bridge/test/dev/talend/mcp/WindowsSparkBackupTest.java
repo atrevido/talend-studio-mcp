@@ -43,7 +43,10 @@ public final class WindowsSparkBackupTest {
             Assert-Private $p
             """);
         String id = backupId();
-        WindowsSparkBackup.write(root, id, DESIGN.clone(), PROPERTIES.clone());
+        boolean[] checkpointPassed = {false};
+        WindowsSparkBackup.write(root, id, DESIGN.clone(), PROPERTIES.clone(),
+            directory -> checkpointPassed[0] = inspectBeforeWrite(directory));
+        check(checkpointPassed[0], "Independent Windows backup checkpoint failed");
         Path backup = root.resolve(id);
         checkBackup(root, backup);
         powerShell("inspect backup directory and file DACLs", backup, null, """
@@ -120,6 +123,66 @@ public final class WindowsSparkBackupTest {
     private static void checkBytes(Path path, byte[] expected) throws IOException {
         check(Files.isRegularFile(path, NOFOLLOW_LINKS), "Not a regular backup file: " + path);
         check(Arrays.equals(Files.readAllBytes(path), expected), "Wrong persisted bytes: " + path);
+    }
+
+    private static boolean inspectBeforeWrite(Path directory) {
+        for (String name : BACKUP_FILES) {
+            Path file = directory.resolve(name);
+            System.out.printf("backup-checkpoint %s readable=%b writable=%b%n",
+                name, Files.isReadable(file), Files.isWritable(file));
+        }
+        try {
+            powerShell("inspect backup checkpoint", directory, null, """
+                function Owner-Kind($sid) {
+                    if ($sid -eq $userSid) { return 'current-user' }
+                    if ($sid -eq $adminsSid) { return 'builtin-administrators' }
+                    if ($sid -eq 'S-1-5-18') { return 'system' }
+                    return 'other'
+                }
+                $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+                try { $defaultOwner = Owner-Kind $identity.Owner.Value } catch { $defaultOwner = 'unreadable' }
+                finally { $identity.Dispose() }
+                Write-Output ('backup-checkpoint token-default-owner=' + $defaultOwner)
+                $passed = $true
+                foreach ($name in @('directory', 'design.item', 'locked.properties')) {
+                    $path = $p
+                    $length = 'not-applicable'
+                    if ($name -ne 'directory') {
+                        $path = [IO.Path]::Combine($p, $name)
+                        try {
+                            if ([IO.FileInfo]::new($path).Length -eq 0) { $length = 'zero' }
+                            else { $length = 'nonzero' }
+                        } catch { $length = 'unreadable' }
+                    }
+                    $owner = 'unreadable'
+                    $userGrant = 'unknown'
+                    try {
+                        $sd = Read-Descriptor $path
+                        $owner = Owner-Kind $sd.Owner.Value
+                        $userGrant = 'missing'
+                        foreach ($ace in $sd.DiscretionaryAcl) {
+                            if ($ace.AceType -eq [System.Security.AccessControl.AceType]::AccessAllowed -and
+                                $ace.SecurityIdentifier.Value -eq $userSid -and $ace.AccessMask -ne 0 -and
+                                -not ($ace.AceFlags -band [System.Security.AccessControl.AceFlags]::InheritOnly)) {
+                                $userGrant = 'present'
+                                break
+                            }
+                        }
+                    } catch {}
+                    try { Assert-Private $path; $privacy = 'private' } catch { $privacy = 'rejected' }
+                    Write-Output ('backup-checkpoint {0} owner={1} dacl={2} user-grant={3} length={4}' -f
+                        $name, $owner, $privacy, $userGrant, $length)
+                    if ($owner -ne 'current-user' -or $privacy -ne 'private' -or
+                        $userGrant -ne 'present' -or ($name -ne 'directory' -and $length -ne 'zero')) { $passed = $false }
+                }
+                if (-not $passed) { exit 1 }
+                """);
+            return true;
+        } catch (IOException failure) {
+            // Preserve the production check and its failure code; do not print fixture exception text.
+            System.out.println("backup-checkpoint independent-check=failed");
+            return false;
+        }
     }
 
     private static void rejectAclChangeBeforeWrite(Path root) throws IOException {
