@@ -52,9 +52,31 @@ jobs:
           package-manager-cache: false
       - run: node --test test/install.mjs
 
+  windows-backup:
+    name: Spark backup ACLs (Windows NTFS)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify private snapshots without Studio
+        working-directory: talend-studio-bridge
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'backup-classes'
+          javac --release 21 -encoding UTF-8 -d $out src/dev/talend/mcp/WindowsSparkBackup.java test/dev/talend/mcp/WindowsSparkBackupTest.java
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          java -cp $out dev.talend.mcp.WindowsSparkBackupTest
+          exit $LASTEXITCODE
+
   release:
     name: Source release
-    needs: [node, installer]
+    needs: [node, installer, windows-backup]
     if: >-
       github.repository == 'atrevido/talend-studio-mcp' &&
       github.event_name == 'push' &&

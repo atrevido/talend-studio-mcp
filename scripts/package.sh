@@ -24,6 +24,7 @@ set -- \
   talend-studio-bridge/src/dev/talend/mcp/SparkBatchSave.java \
   talend-studio-bridge/src/dev/talend/mcp/SparkJobletGraph.java \
   talend-studio-bridge/src/dev/talend/mcp/StudioRoutine.java \
+  talend-studio-bridge/src/dev/talend/mcp/WindowsSparkBackup.java \
   talend-studio-bridge/test/dev/talend/mcp/ApplyJobGraphTest.java \
   talend-studio-bridge/test/dev/talend/mcp/OpenSparkEditorTest.java \
   talend-studio-bridge/test/dev/talend/mcp/SparkBatchGraphTest.java \
@@ -31,6 +32,7 @@ set -- \
   talend-studio-bridge/test/dev/talend/mcp/SparkCodeWireTest.java \
   talend-studio-bridge/test/dev/talend/mcp/SparkJobletGraphTest.java \
   talend-studio-bridge/test/dev/talend/mcp/StudioRoutineTest.java \
+  talend-studio-bridge/test/dev/talend/mcp/WindowsSparkBackupTest.java \
   talend-studio-bridge/test/dev/talend/mcp/JobGraphTest.java
 
 for source do

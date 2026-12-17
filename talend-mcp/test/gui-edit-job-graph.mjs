@@ -778,6 +778,12 @@ test('Spark Java CODE preview and transport never echo an untrusted reply', asyn
   } });
   const aliased = await edit(alias.config, codeSpec(codeOp, false));
   assert.deepEqual([aliased.stage, aliased.reason, aliased.applied], ['preflight', 'properties-design-resource-alias', false]);
+  const blocked = await sparkBridge(t, codeChange, codeAfter, { baseline: codeBefore, receipt: {
+    ok: false, applied: false, stage: 'backup', error: 'windows-backup-empty',
+  } });
+  const backupFailure = await edit(blocked.config, codeSpec());
+  assert.deepEqual([backupFailure.stage, backupFailure.reason, backupFailure.applied], ['backup', 'windows-backup-empty', false]);
+  assert.equal(blocked.calls.length, 2);
   const transport = await bridge(t, () => `unexpected ${secret}`, { raw: true });
   const failed = await edit(transport.config, codeSpec(codeOp, false));
   assert.deepEqual([failed.ok, failed.applied, failed.step, failed.transport], [false, false, 'edit', true]);

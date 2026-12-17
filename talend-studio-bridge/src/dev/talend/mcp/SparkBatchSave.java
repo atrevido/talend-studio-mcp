@@ -384,7 +384,8 @@ final class SparkBatchSave {
     }
 
     private static String diagnostic(Throwable problem) {
-        return problem instanceof Refusal ? problem.getMessage() : problem.getClass().getSimpleName();
+        return problem instanceof Refusal || problem instanceof WindowsSparkBackup.Failure
+            ? problem.getMessage() : problem.getClass().getSimpleName();
     }
 
     private void closed(String id) { require(!editorOpen.test(id), "Spark Batch editor is open; close it first"); }
@@ -595,11 +596,6 @@ final class SparkBatchSave {
 
     private String persistBackup(MapReduceProcessItem item, Map<String, byte[]> snapshot) throws Exception {
         Path root = backupRoot.toAbsolutePath().normalize();
-        require(root.equals(root.toRealPath()), "Spark Batch backup parent is not a real, non-symlink path");
-        UserPrincipal owner = root.getFileSystem().getUserPrincipalLookupService()
-            .lookupPrincipalByName(System.getProperty("user.name"));
-        protectedParent(root, owner);
-        protectedParent(root.getParent(), owner);
         requireOutsideProject(root, item.eResource());
         requireOutsideProject(root, designResource(item));
         byte[] design = snapshot.get(fileOf(designResource(item)).getCanonicalPath());
@@ -607,6 +603,15 @@ final class SparkBatchSave {
         require(design != null && props != null, "Spark Batch backup does not have both locked snapshots");
 
         String id = "graph-backup-" + UUID.randomUUID();
+        if (java.io.File.separatorChar == '\\') {
+            WindowsSparkBackup.write(root, id, design, props);
+            return id;
+        }
+        require(root.equals(root.toRealPath()), "Spark Batch backup parent is not a real, non-symlink path");
+        UserPrincipal owner = root.getFileSystem().getUserPrincipalLookupService()
+            .lookupPrincipalByName(System.getProperty("user.name"));
+        protectedParent(root, owner);
+        protectedParent(root.getParent(), owner);
         Path directory = Files.createDirectory(root.resolve(id), PosixFilePermissions.asFileAttribute(PRIVATE_DIRECTORY));
         PosixFileAttributes attrs = Files.readAttributes(directory, PosixFileAttributes.class, NOFOLLOW_LINKS);
         require(attrs.isDirectory() && owner.equals(attrs.owner()) && PRIVATE_DIRECTORY.equals(attrs.permissions()),
