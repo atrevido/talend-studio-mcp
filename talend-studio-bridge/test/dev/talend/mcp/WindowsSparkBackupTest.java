@@ -44,9 +44,12 @@ public final class WindowsSparkBackupTest {
             """);
         String id = backupId();
         boolean[] checkpointPassed = {false};
-        WindowsSparkBackup.write(root, id, DESIGN.clone(), PROPERTIES.clone(),
-            directory -> checkpointPassed[0] = inspectBeforeWrite(directory));
-        check(checkpointPassed[0], "Independent Windows backup checkpoint failed");
+        WindowsSparkBackup.write(root, id, DESIGN.clone(), PROPERTIES.clone(), directory -> {
+            check(!checkpointPassed[0], "Duplicate Windows backup checkpoint");
+            assertBeforeWrite(directory);
+            checkpointPassed[0] = true;
+        });
+        check(checkpointPassed[0], "Windows backup checkpoint not reached");
         Path backup = root.resolve(id);
         checkBackup(root, backup);
         powerShell("inspect backup directory and file DACLs", backup, null, """
@@ -100,7 +103,7 @@ public final class WindowsSparkBackupTest {
             foreach ($pair in @(@('root-junction', $p), @('parent-junction', $parent))) {
                 $link = [IO.Path]::Combine($q, $pair[0])
                 [void](New-Item -ItemType Junction -Path $link -Target $pair[1])
-                if (-not ([IO.File]::GetAttributes($link) -band [IO.FileAttributes]::ReparsePoint)) {
+                if (-not [IO.File]::GetAttributes($link).HasFlag([IO.FileAttributes]::ReparsePoint)) {
                     throw ('Expected a junction: ' + $link)
                 }
             }
@@ -125,64 +128,33 @@ public final class WindowsSparkBackupTest {
         check(Arrays.equals(Files.readAllBytes(path), expected), "Wrong persisted bytes: " + path);
     }
 
-    private static boolean inspectBeforeWrite(Path directory) {
-        for (String name : BACKUP_FILES) {
-            Path file = directory.resolve(name);
-            System.out.printf("backup-checkpoint %s readable=%b writable=%b%n",
-                name, Files.isReadable(file), Files.isWritable(file));
-        }
-        try {
-            powerShell("inspect backup checkpoint", directory, null, """
-                function Owner-Kind($sid) {
-                    if ($sid -eq $userSid) { return 'current-user' }
-                    if ($sid -eq $adminsSid) { return 'builtin-administrators' }
-                    if ($sid -eq 'S-1-5-18') { return 'system' }
-                    return 'other'
+    private static void assertBeforeWrite(Path directory) throws IOException {
+        checkEmptyBackup(directory);
+        powerShell("verify private backup checkpoint", directory, null, """
+            $sidType = [System.Security.Principal.SecurityIdentifier]
+            foreach ($label in @('directory', 'design.item', 'locked.properties')) {
+                $candidate = $p
+                if ($label -ne 'directory') { $candidate = [IO.Path]::Combine($p, $label) }
+                try {
+                    Assert-Private $candidate
+                    $security = Read-TestAcl $candidate
+                } catch { throw ('Private DACL check failed for ' + $label) }
+                if ($security.GetOwner($sidType).Value -cne $userSid) {
+                    throw ('Expected current-user owner for ' + $label)
                 }
-                $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-                try { $defaultOwner = Owner-Kind $identity.Owner.Value } catch { $defaultOwner = 'unreadable' }
-                finally { $identity.Dispose() }
-                Write-Output ('backup-checkpoint token-default-owner=' + $defaultOwner)
-                $passed = $true
-                foreach ($name in @('directory', 'design.item', 'locked.properties')) {
-                    $path = $p
-                    $length = 'not-applicable'
-                    if ($name -ne 'directory') {
-                        $path = [IO.Path]::Combine($p, $name)
-                        try {
-                            if ([IO.FileInfo]::new($path).Length -eq 0) { $length = 'zero' }
-                            else { $length = 'nonzero' }
-                        } catch { $length = 'unreadable' }
+                $hasReadGrant = $false
+                foreach ($rule in $security.GetAccessRules($true, $true, $sidType)) {
+                    if ($rule.IdentityReference.Value -ceq $userSid -and
+                        $rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+                        $rule.FileSystemRights.HasFlag([System.Security.AccessControl.FileSystemRights]::ReadData) -and
+                        -not $rule.PropagationFlags.HasFlag([System.Security.AccessControl.PropagationFlags]::InheritOnly)) {
+                        $hasReadGrant = $true
+                        break
                     }
-                    $owner = 'unreadable'
-                    $userGrant = 'unknown'
-                    try {
-                        $sd = Read-Descriptor $path
-                        $owner = Owner-Kind $sd.Owner.Value
-                        $userGrant = 'missing'
-                        foreach ($ace in $sd.DiscretionaryAcl) {
-                            if ($ace.AceType -eq [System.Security.AccessControl.AceType]::AccessAllowed -and
-                                $ace.SecurityIdentifier.Value -eq $userSid -and $ace.AccessMask -ne 0 -and
-                                -not ($ace.AceFlags -band [System.Security.AccessControl.AceFlags]::InheritOnly)) {
-                                $userGrant = 'present'
-                                break
-                            }
-                        }
-                    } catch {}
-                    try { Assert-Private $path; $privacy = 'private' } catch { $privacy = 'rejected' }
-                    Write-Output ('backup-checkpoint {0} owner={1} dacl={2} user-grant={3} length={4}' -f
-                        $name, $owner, $privacy, $userGrant, $length)
-                    if ($owner -ne 'current-user' -or $privacy -ne 'private' -or
-                        $userGrant -ne 'present' -or ($name -ne 'directory' -and $length -ne 'zero')) { $passed = $false }
                 }
-                if (-not $passed) { exit 1 }
-                """);
-            return true;
-        } catch (IOException failure) {
-            // Preserve the production check and its failure code; do not print fixture exception text.
-            System.out.println("backup-checkpoint independent-check=failed");
-            return false;
-        }
+                if (-not $hasReadGrant) { throw ('Expected effective current-user ReadData allow for ' + $label) }
+            }
+            """);
     }
 
     private static void rejectAclChangeBeforeWrite(Path root) throws IOException {
@@ -217,12 +189,12 @@ public final class WindowsSparkBackupTest {
     }
 
     private static void checkEmptyBackup(Path directory) throws IOException {
-        check(Files.isDirectory(directory, NOFOLLOW_LINKS), "Not a backup directory: " + directory);
+        check(Files.isDirectory(directory, NOFOLLOW_LINKS), "Not a backup directory at ACL checkpoint");
         check(entries(directory).equals(BACKUP_FILES), "Expected both backup files at ACL checkpoint");
         for (String name : BACKUP_FILES) {
             Path file = directory.resolve(name);
             check(Files.isRegularFile(file, NOFOLLOW_LINKS) && Files.size(file) == 0,
-                "Expected a zero-byte regular backup file: " + file);
+                "Expected a zero-byte regular backup file: " + name);
         }
     }
 
@@ -261,8 +233,8 @@ public final class WindowsSparkBackupTest {
             powerShell("clean up synthetic tree without following junctions", base, null, """
                 function Remove-TestEntry($path) {
                     $attributes = [IO.File]::GetAttributes($path)
-                    if ($attributes -band [IO.FileAttributes]::Directory) {
-                        if (-not ($attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    if ($attributes.HasFlag([IO.FileAttributes]::Directory)) {
+                        if (-not $attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
                             foreach ($entry in [IO.Directory]::GetFileSystemEntries($path)) { Remove-TestEntry $entry }
                         }
                         [IO.Directory]::Delete($path, $false)
@@ -281,12 +253,14 @@ public final class WindowsSparkBackupTest {
         $parent = [IO.Path]::GetDirectoryName($p)
         $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
         $adminsSid = 'S-1-5-32-544'
-        function Read-Descriptor($path) {
+        function Read-TestAcl($path) {
             $attributes = [IO.File]::GetAttributes($path)
-            if ($attributes -band [IO.FileAttributes]::ReparsePoint) { throw ('Unexpected reparse point: ' + $path) }
-            if ($attributes -band [IO.FileAttributes]::Directory) {
-                $acl = [IO.Directory]::GetAccessControl($path)
-            } else { $acl = [IO.File]::GetAccessControl($path) }
+            if ($attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw ('Unexpected reparse point: ' + $path) }
+            if ($attributes.HasFlag([IO.FileAttributes]::Directory)) { return [IO.Directory]::GetAccessControl($path) }
+            return [IO.File]::GetAccessControl($path)
+        }
+        function Read-Descriptor($path) {
+            $acl = Read-TestAcl $path
             return [System.Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
         }
         function New-TestDirectory($path, $extra = '', $owner = $userSid) {
@@ -295,7 +269,8 @@ public final class WindowsSparkBackupTest {
             $security.SetSecurityDescriptorSddlForm(('O:{0}D:P(A;OICI;FA;;;{1})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA){2}' -f $owner, $userSid, $extra))
             [void][IO.Directory]::CreateDirectory($path, $security)
             $sd = Read-Descriptor $path
-            if ($sd.Owner.Value -ne $owner -or -not ($sd.ControlFlags -band [System.Security.AccessControl.ControlFlags]::DiscretionaryAclProtected)) {
+            if ($sd.Owner.Value -ne $owner -or
+                -not $sd.ControlFlags.HasFlag([System.Security.AccessControl.ControlFlags]::DiscretionaryAclProtected)) {
                 throw ('Fixture owner or DACL protection was not applied: ' + $path)
             }
         }
@@ -303,7 +278,7 @@ public final class WindowsSparkBackupTest {
             $sd = Read-Descriptor $path
             $allowed = @($userSid, 'S-1-5-18', $adminsSid)
             if ($allowed -notcontains $sd.Owner.Value) { throw ('Unexpected owner on: ' + $path) }
-            if (-not ($sd.ControlFlags -band [System.Security.AccessControl.ControlFlags]::DiscretionaryAclPresent) -or
+            if (-not $sd.ControlFlags.HasFlag([System.Security.AccessControl.ControlFlags]::DiscretionaryAclPresent) -or
                 $null -eq $sd.DiscretionaryAcl -or $sd.DiscretionaryAcl.Count -eq 0) {
                 throw ('Missing private DACL: ' + $path)
             }
@@ -318,7 +293,8 @@ public final class WindowsSparkBackupTest {
             foreach ($ace in $sd.DiscretionaryAcl) {
                 if ($ace.AceType -eq [System.Security.AccessControl.AceType]::AccessAllowed -and
                     $ace.SecurityIdentifier.Value -eq 'S-1-1-0' -and $ace.IsInherited -eq $inherited -and
-                    ($ace.AccessMask -band 1) -and -not ($ace.AceFlags -band [System.Security.AccessControl.AceFlags]::InheritOnly)) { return }
+                    ([int]$ace.AccessMask -band [int][System.Security.AccessControl.FileSystemRights]::ReadData) -ne 0 -and
+                    -not $ace.AceFlags.HasFlag([System.Security.AccessControl.AceFlags]::InheritOnly)) { return }
             }
             throw ('Expected effective Everyone ReadData/ListDirectory ACE on: ' + $path)
         }
