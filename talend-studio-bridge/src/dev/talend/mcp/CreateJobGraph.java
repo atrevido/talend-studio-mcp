@@ -43,9 +43,9 @@ final class CreateJobGraph {
     static final Pattern PROJECTION = Pattern.compile(
         "(?i)SELECT +(\\*|[A-Za-z][A-Za-z0-9_]*(?: *, *[A-Za-z][A-Za-z0-9_]*)*) +FROM +([A-Za-z][A-Za-z0-9_]*)");
 
-    private record Column(String name, String type, boolean nullable) {}
-    private record Spec(String id, String component, int x, int y, List<Column> columns, Map<String, Object> params) {}
-    private record Link(String from, String to, String label) {}
+    record Column(String name, String type, boolean nullable) {}
+    record Spec(String id, String component, int x, int y, List<Column> columns, Map<String, Object> params) {}
+    record Link(String from, String to, String label) {}
     record Plan(String project, String label, boolean spark, boolean dryRun, List<Spec> nodes, List<Link> links) {}
 
     static Plan parse(String payload) {
@@ -77,38 +77,8 @@ final class CreateJobGraph {
             String id = uniqueIdentifier(raw.get("id"), names, "node id");
             int x = integer(raw.get("x"), 0, 10000, "x");
             int y = integer(raw.get("y"), 0, 10000, "y");
-            var schema = Json.list(raw.get("schema"));
-            require(!schema.isEmpty() && schema.size() <= 16, "schema must have 1–16 columns");
-            List<Column> columns = new ArrayList<>();
-            Set<String> columnNames = new HashSet<>();
-            for (var rawColumn : schema) {
-                var column = Json.map(rawColumn);
-                fields(column, "column", "name", "type", "nullable");
-                String name = uniqueIdentifier(column.get("name"), columnNames, "column name");
-                String type = string(column.get("type"), "column type");
-                require(TYPES.contains(type), "unsupported column type: " + type);
-                columns.add(new Column(name, type, bool(column, "nullable", true)));
-            }
-            var params = Json.map(raw.get("parameters"));
-            switch (component) {
-                case "tFixedFlowInput" -> {
-                    fields(params, component, "NB_ROWS", "VALUES");
-                    integer(params.get("NB_ROWS"), 1, 1000, "NB_ROWS");
-                    var values = Json.list(params.get("VALUES"));
-                    require(values.size() == columns.size(), "VALUES must contain one literal per schema column");
-                    for (int i = 0; i < columns.size(); i++) literal(columns.get(i), values.get(i));
-                }
-                case "tSqlRow" -> {
-                    fields(params, component, "SQL_QUERY");
-                    require(string(params.get("SQL_QUERY"), "SQL_QUERY").length() <= 1500, "SQL_QUERY is too long");
-                }
-                case "tLogRow" -> {
-                    fields(params, component, "PRINT_HEADER");
-                    require(params.get("PRINT_HEADER") instanceof Boolean, "PRINT_HEADER must be a boolean");
-                }
-                default -> throw new IllegalStateException(component);
-            }
-            nodes.add(new Spec(id, component, x, y, columns, params));
+            var columns = schema(raw.get("schema"));
+            nodes.add(new Spec(id, component, x, y, columns, parameters(component, raw.get("parameters"), columns)));
         }
         for (var rawLink : rawLinks) {
             var link = Json.map(rawLink);
@@ -119,7 +89,51 @@ final class CreateJobGraph {
                 "expected ordered FLOW link from " + from + " to " + to);
             links.add(new Link(from, to, uniqueIdentifier(link.get("label"), names, "flow label")));
         }
-        if (spark) {
+        validateFlowSchemas(nodes, links);
+        return new Plan(project, label, spark, dryRun, nodes, links);
+    }
+
+    static List<Column> schema(Object value) {
+        var schema = Json.list(value);
+        require(!schema.isEmpty() && schema.size() <= 16, "schema must have 1–16 columns");
+        List<Column> columns = new ArrayList<>();
+        Set<String> columnNames = new HashSet<>();
+        for (var rawColumn : schema) {
+            var column = Json.map(rawColumn);
+            fields(column, "column", "name", "type", "nullable");
+            String name = uniqueIdentifier(column.get("name"), columnNames, "column name");
+            String type = string(column.get("type"), "column type");
+            require(TYPES.contains(type), "unsupported column type: " + type);
+            columns.add(new Column(name, type, bool(column, "nullable", true)));
+        }
+        return List.copyOf(columns);
+    }
+
+    static Map<String, Object> parameters(String component, Object value, List<Column> columns) {
+        var params = Json.map(value);
+        switch (component) {
+            case "tFixedFlowInput" -> {
+                fields(params, component, "NB_ROWS", "VALUES");
+                integer(params.get("NB_ROWS"), 1, 1000, "NB_ROWS");
+                var values = Json.list(params.get("VALUES"));
+                require(values.size() == columns.size(), "VALUES must contain one literal per schema column");
+                for (int i = 0; i < columns.size(); i++) literal(columns.get(i), values.get(i));
+            }
+            case "tSqlRow" -> {
+                fields(params, component, "SQL_QUERY");
+                require(string(params.get("SQL_QUERY"), "SQL_QUERY").length() <= 1500, "SQL_QUERY is too long");
+            }
+            case "tLogRow" -> {
+                fields(params, component, "PRINT_HEADER");
+                require(params.get("PRINT_HEADER") instanceof Boolean, "PRINT_HEADER must be a boolean");
+            }
+            default -> throw new IllegalArgumentException("unsupported native component: " + component);
+        }
+        return params;
+    }
+
+    static void validateFlowSchemas(List<Spec> nodes, List<Link> links) {
+        if (nodes.size() == 3) {
             var query = PROJECTION.matcher((String) nodes.get(1).params.get("SQL_QUERY"));
             require(query.matches() && links.getFirst().label.equals(query.group(2)),
                 "SQL_QUERY must be a simple SELECT projection FROM the first FLOW label");
@@ -135,7 +149,6 @@ final class CreateJobGraph {
         }
         require(nodes.getLast().columns.equals(nodes.get(nodes.size() - 2).columns),
             "tLogRow schema must match its incoming FLOW schema");
-        return new Plan(project, label, spark, dryRun, nodes, links);
     }
 
     static String create(Plan plan) throws Exception {
@@ -153,20 +166,8 @@ final class CreateJobGraph {
         property.setStatusCode("");
         item.setProperty(property);
         if (plan.spark) property.getAdditionalProperties().put("FRAMEWORK", "Spark");
-        var components = ComponentsFactoryProvider.getInstance();
-        require(!components.isInitializing(), "Studio component registry is still initializing");
         String family = plan.spark ? "SPARK" : "DI";
-        List<IComponent> palette = new ArrayList<>();
-        for (var spec : plan.nodes) {
-            IComponent component = components.get(spec.component, family);
-            require(component != null && family.equals(component.getType()), "native component is not available: " + spec.component);
-            palette.add(component);
-        }
-        if (plan.spark) {
-            require(components.get("tSparkConfiguration", "SPARK") != null
-                && GlobalServiceRegister.getDefault().isServiceRegistered(ICreateMRProcessService.class),
-                "native Spark Batch job support is unavailable");
-        }
+        List<IComponent> palette = palette(plan.nodes, plan.spark);
         if (plan.dryRun) return "{\"ok\":true,\"dryRun\":true,\"applied\":false}";
         property.setId(factory.getNextId());
         var context = factory.getRepositoryContext();
@@ -177,7 +178,8 @@ final class CreateJobGraph {
             : new Process(property);
         try {
             require(model != null && family.equals(model.getComponentsType()), "designer created the wrong Job model");
-            item.setProcess(design(model, plan, palette));
+            model.setRoutineDependencies(RoutinesUtil.createDependenciesInPreference());
+            item.setProcess(design(model, plan.nodes, plan.links, plan.spark, palette));
         } finally {
             if (model != null) model.dispose();
         }
@@ -215,11 +217,48 @@ final class CreateJobGraph {
         }
     }
 
-    private static ProcessType design(Process model, Plan plan, List<IComponent> palette) throws Exception {
-        model.setRoutineDependencies(RoutinesUtil.createDependenciesInPreference());
-        if (plan.spark) SPARK_SETTINGS.forEach((key, value) -> set(model, key, value));
+    private static List<IComponent> palette(List<Spec> specs, boolean spark) {
+        var components = ComponentsFactoryProvider.getInstance();
+        require(!components.isInitializing(), "Studio component registry is still initializing");
+        String family = spark ? "SPARK" : "DI";
+        List<IComponent> result = new ArrayList<>();
+        for (var spec : specs) {
+            IComponent component = components.get(spec.component, family);
+            require(component != null && family.equals(component.getType()), "native component is not available: " + spec.component);
+            result.add(component);
+        }
+        if (spark) {
+            require(components.get("tSparkConfiguration", "SPARK") != null
+                && GlobalServiceRegister.getDefault().isServiceRegistered(ICreateMRProcessService.class),
+                "native Spark Batch job support is unavailable");
+        }
+        return result;
+    }
+
+    /** Serialize only the branch in a detached native Spark designer, never load or save the target Joblet here. */
+    static ProcessType sparkBranch(List<Spec> specs, List<Link> links) throws Exception {
+        var palette = palette(specs, true);
+        var item = MapRedPropertiesFactory.eINSTANCE.createMapReduceProcessItem();
+        var property = PropertiesFactory.eINSTANCE.createProperty();
+        property.setId("_mcp_graph_scratch");
+        property.setLabel("McpGraphScratch");
+        property.setVersion("0.1");
+        property.getAdditionalProperties().put("FRAMEWORK", "Spark");
+        item.setProperty(property);
+        Process model = GlobalServiceRegister.getDefault().getService(ICreateMRProcessService.class).createSparkProcess(property);
+        try {
+            require(model != null && "SPARK".equals(model.getComponentsType()), "designer created the wrong Spark model");
+            return design(model, specs, links, true, palette);
+        } finally {
+            if (model != null) model.dispose();
+        }
+    }
+
+    private static ProcessType design(Process model, List<Spec> specs, List<Link> links, boolean spark,
+            List<IComponent> palette) {
+        if (spark) SPARK_SETTINGS.forEach((key, value) -> set(model, key, value));
         List<Node> nodes = new ArrayList<>();
-        for (var spec : plan.nodes) {
+        for (var spec : specs) {
             Node node = new Node(palette.get(nodes.size()), model, spec.id);
             require(spec.id.equals(node.getUniqueName()), "designer changed node id: " + spec.id);
             node.setLocation(new Point(spec.x, spec.y));
@@ -238,7 +277,8 @@ final class CreateJobGraph {
                 nativeColumn.setUsefulColumn(true);
                 table.getListColumns().add(nativeColumn);
             }
-            switch (spec.component) {
+            // An existing source is represented only to create its native FLOW; its scratch node is discarded.
+            if (spec.params != null) switch (spec.component) {
                 case "tFixedFlowInput" -> {
                     set(node, "USE_SINGLEMODE", true);
                     set(node, "NB_ROWS", spec.params.get("NB_ROWS").toString());
@@ -260,8 +300,8 @@ final class CreateJobGraph {
             model.addNodeContainer(new NodeContainer(node));
             nodes.add(node);
         }
-        for (int i = 0; i < plan.links.size(); i++) {
-            var link = plan.links.get(i);
+        for (int i = 0; i < links.size(); i++) {
+            var link = links.get(i);
             Node from = nodes.get(i);
             Node to = nodes.get(i + 1);
             var out = from.getConnectorFromName("FLOW");
@@ -272,7 +312,7 @@ final class CreateJobGraph {
         }
         model.checkStartNodes();
         ProcessType design = model.getProcessTypeSnapshot();
-        require(design.getNode().size() == nodes.size() && design.getConnection().size() == plan.links.size(),
+        require(design.getNode().size() == nodes.size() && design.getConnection().size() == links.size(),
             "native designer snapshot does not contain all nodes and links");
         return design;
     }
@@ -315,7 +355,7 @@ final class CreateJobGraph {
         return name;
     }
 
-    private static String uniqueIdentifier(Object value, Set<String> seen, String field) {
+    static String uniqueIdentifier(Object value, Set<String> seen, String field) {
         String name = identifier(value, field);
         require(seen.add(name.toLowerCase(Locale.ROOT)), "duplicate " + field + ": " + name);
         return name;

@@ -10,14 +10,27 @@ set -- \
   talend-mcp/package.json talend-mcp/bin/talend-mcp.js \
   talend-mcp/src/config.js talend-mcp/src/engine.js \
   talend-mcp/src/gui-create-job.js talend-mcp/src/gui-edit-job-graph.js talend-mcp/src/gui.js \
+  talend-mcp/src/gui-routine.js \
   talend-mcp/src/items.js talend-mcp/src/server.js talend-mcp/src/tools.js \
   talend-mcp/src/xml.js \
   talend-mcp/test/gui-create-job.mjs talend-mcp/test/gui-edit-job-graph.mjs talend-mcp/test/smoke.mjs \
+  talend-mcp/test/gui-routine.mjs \
   talend-studio-bridge/META-INF/MANIFEST.MF talend-studio-bridge/build.sh \
   talend-studio-bridge/src/dev/talend/mcp/CreateJobGraph.java \
   talend-studio-bridge/src/dev/talend/mcp/EditJobGraph.java \
   talend-studio-bridge/src/dev/talend/mcp/Json.java \
   talend-studio-bridge/src/dev/talend/mcp/McpActivator.java \
+  talend-studio-bridge/src/dev/talend/mcp/SparkBatchGraph.java \
+  talend-studio-bridge/src/dev/talend/mcp/SparkBatchSave.java \
+  talend-studio-bridge/src/dev/talend/mcp/SparkJobletGraph.java \
+  talend-studio-bridge/src/dev/talend/mcp/StudioRoutine.java \
+  talend-studio-bridge/test/dev/talend/mcp/ApplyJobGraphTest.java \
+  talend-studio-bridge/test/dev/talend/mcp/OpenSparkEditorTest.java \
+  talend-studio-bridge/test/dev/talend/mcp/SparkBatchGraphTest.java \
+  talend-studio-bridge/test/dev/talend/mcp/SparkBatchSaveTest.java \
+  talend-studio-bridge/test/dev/talend/mcp/SparkCodeWireTest.java \
+  talend-studio-bridge/test/dev/talend/mcp/SparkJobletGraphTest.java \
+  talend-studio-bridge/test/dev/talend/mcp/StudioRoutineTest.java \
   talend-studio-bridge/test/dev/talend/mcp/JobGraphTest.java
 
 for source do

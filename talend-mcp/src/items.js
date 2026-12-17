@@ -185,6 +185,7 @@ export function parseGraph(text, { parameterValue = (value) => value } = {}) {
         values: [],
       };
       connections.push(currentConnection);
+      if (tag.selfClosing) currentConnection = null;
       continue;
     }
     if (tag.name === 'context' || tag.name.endsWith('ContextType')) {

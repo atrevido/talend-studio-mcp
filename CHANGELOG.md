@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.13.0 — Unreleased
+
+This minor release adds compatible operations on top of v0.12.0, the first source release.
+
+- Extend `gui_edit_job_graph` to append one native FLOW branch to an existing Spark Joblet, using `addNode`, `setSchema`, and `connect`; no physical Joblet port or existing-schema edits.
+- Add guarded Spark Batch `tJava` insertion, single-input/single-output Spark Joblet replacement, and intermediate flag normalization. `setSparkJavaCode` updates only native `CODE` on 1–64 exact `tJava` nodes, pins the item version and revision, and reports hashes rather than source. Its 128 KiB limit covers the full bridge request. Spark Batch saves require an exclusive repository lock and retain a pre-save backup. See [Native Job Designer](docs/ARCHITECTURE.md#native-job-designer).
+- Add [live custom Java routine tools](docs/ARCHITECTURE.md#live-custom-java-routines) for source read, cache-only status, and revision-pinned source replacement without compilation.
+
 ## v0.12.0 — Native Job Designer
 
 - Unified the MCP server and Studio bridge release version.

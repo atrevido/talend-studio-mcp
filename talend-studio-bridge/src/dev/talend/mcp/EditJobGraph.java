@@ -4,6 +4,7 @@ import static dev.talend.mcp.CreateJobGraph.*;
 import static dev.talend.mcp.McpActivator.param;
 import static dev.talend.mcp.McpActivator.quote;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -16,6 +17,7 @@ import java.util.regex.Pattern;
 import org.eclipse.emf.ecore.EAttribute;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.EStructuralFeature;
+import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.talend.designer.core.model.utils.emf.talendfile.ConnectionType;
 import org.talend.designer.core.model.utils.emf.talendfile.ElementParameterType;
 import org.talend.designer.core.model.utils.emf.talendfile.ElementValueType;
@@ -23,6 +25,7 @@ import org.talend.designer.core.model.utils.emf.talendfile.MetadataType;
 import org.talend.designer.core.model.utils.emf.talendfile.NodeType;
 import org.talend.designer.core.model.utils.emf.talendfile.ProcessType;
 import org.talend.designer.core.model.utils.emf.talendfile.SubjobType;
+import org.talend.designer.joblet.model.JobletProcess;
 
 /** Plans guarded mutations of a single, closed repository design. No repository access here. */
 final class EditJobGraph {
@@ -31,18 +34,32 @@ final class EditJobGraph {
     private static final Pattern TABLE_LITERAL = Pattern.compile(
         "true|false|null|[-+]?[0-9]+(?:\\.[0-9]+)?[lLfFdD]?|\"(?:[^\"\\\\\\r\\n]|\\\\[btnfr\"\\\\])*\"");
     private static final Pattern GLOBAL_MAP = Pattern.compile("(?i)\\b(?:globalMap|getGlobalMap|globalMapGet)\\b");
+    private static final Set<String> STRUCTURAL = Set.of("addNode", "setSchema", "connect");
+    private static final String CODE_BATCH = "setSparkJavaCode";
+    private static final Set<String> SPARK_BATCH = Set.of("insertSparkJava", "replaceSparkJoblet", "normalizeSparkJavaFlags", CODE_BATCH);
+    static final int MAX_WIRE_BYTES = 128 * 1024;
+    private static final int CODE_PAYLOAD_BYTES = MAX_WIRE_BYTES - "editJobGraph \n".length();
 
-    record Request(String project, String id, String expectedRevision, int grid, boolean dryRun, List<Object> ops) {}
+    record Request(String project, String id, String expectedRevision, int grid, boolean dryRun, boolean structural,
+            List<Object> ops) {
+        boolean sparkBatch() { return SPARK_BATCH.contains(Json.map(ops.getFirst()).get("op")); }
+    }
     private record Slot(EObject object, EStructuralFeature field) {
         Object get() { return object.eGet(field); }
         void set(Object value) { object.eSet(field, value); }
     }
     private record Original(Object value, boolean set) {}
+    private record Append(EStructuralFeature feature, List<EObject> additions) {
+        @SuppressWarnings("unchecked")
+        List<EObject> values(JobletProcess process) { return (List<EObject>) process.eGet(feature); }
+    }
 
     static final class Changes {
         private final Map<Slot, Object> assignments = new LinkedHashMap<>();
         private final Map<Slot, Original> original = new LinkedHashMap<>();
         private final Map<NodeType, ElementParameterType> newLabels = new LinkedHashMap<>();
+        private final List<Append> appends = new ArrayList<>();
+        private JobletProcess joblet;
         final List<String> diffs = new ArrayList<>();
 
         private void put(EObject object, String field, Object value) {
@@ -54,14 +71,32 @@ final class EditJobGraph {
             }
         }
 
-        boolean empty() { return assignments.isEmpty() && newLabels.isEmpty(); }
+        void append(JobletProcess target, EStructuralFeature feature, List<?> additions) {
+            if (additions.isEmpty()) return;
+            require(joblet == null || joblet == target, "cannot mix structural edit targets");
+            joblet = target;
+            appends.add(new Append(feature, additions.stream().map(EObject.class::cast).toList()));
+        }
+
+        JobletProcess expectedJoblet(JobletProcess target) {
+            require(joblet == target, "structural edit target changed before save");
+            JobletProcess expected = EcoreUtil.copy(target);
+            var copier = new EcoreUtil.Copier();
+            for (var append : appends) append.values(expected).addAll(copier.copyAll(append.additions));
+            copier.copyReferences();
+            return expected;
+        }
+
+        boolean empty() { return assignments.isEmpty() && newLabels.isEmpty() && appends.isEmpty(); }
 
         void apply() {
             assignments.forEach(Slot::set);
             newLabels.forEach((node, label) -> node.getElementParameter().add(label));
+            for (var append : appends) append.values(joblet).addAll(append.additions);
         }
 
         void revert() {
+            for (var append : appends.reversed()) append.values(joblet).removeAll(append.additions);
             newLabels.forEach((node, label) -> node.getElementParameter().remove(label));
             original.forEach((slot, state) -> {
                 if (state.set) slot.set(state.value);
@@ -71,13 +106,22 @@ final class EditJobGraph {
 
         boolean matches() {
             return assignments.entrySet().stream().allMatch(entry -> entry.getValue().equals(entry.getKey().get()))
-                && newLabels.entrySet().stream().allMatch(entry -> entry.getKey().getElementParameter().contains(entry.getValue()));
+                && newLabels.entrySet().stream().allMatch(entry -> entry.getKey().getElementParameter().contains(entry.getValue()))
+                && appends.stream().allMatch(append -> append.values(joblet).containsAll(append.additions));
         }
     }
 
     static Request parse(String payload) {
-        require(payload.length() <= 32_000, "edit-job request is too large");
-        var args = Json.map(Json.parse(payload));
+        require(payload.length() <= CODE_PAYLOAD_BYTES && payload.getBytes(StandardCharsets.UTF_8).length <= CODE_PAYLOAD_BYTES,
+            "edit-job request is too large");
+        Object parsed;
+        try {
+            parsed = Json.parse(payload);
+        } catch (RuntimeException invalid) {
+            throw new IllegalArgumentException("invalid graph edit JSON");
+        }
+        require(parsed instanceof Map<?, ?>, "graph edit must be an object");
+        var args = Json.map(parsed);
         fields(args, "graph edit", "project", "item", "expectedRevision", "grid", "dryRun", "confirm", "ops");
         String project = identifier(args.get("project"), "project");
         String id = ref(args.get("item"), "item ID");
@@ -91,12 +135,28 @@ final class EditJobGraph {
         }
         require(dryRun || revision != null, "expectedRevision is required for apply");
         int grid = args.containsKey("grid") ? integer(args.get("grid"), 1, 400, "grid") : 10;
+        require(args.get("ops") instanceof List<?>, "graph operations must be an array");
         var ops = Json.list(args.get("ops"));
         require(!ops.isEmpty() && ops.size() <= 64, "expected 1–64 graph operations");
-        return new Request(project, id, revision, grid, dryRun, ops);
+        require(ops.stream().allMatch(Map.class::isInstance), "graph operations must be objects");
+        require(payload.length() <= 32_000 || (ops.size() == 1 && CODE_BATCH.equals(Json.map(ops.getFirst()).get("op"))),
+            "edit-job request is too large");
+        boolean structural = false;
+        boolean ordinary = false;
+        boolean sparkBatch = false;
+        for (Object raw : ops) {
+            String op = string(Json.map(raw).get("op"), "op");
+            if (SPARK_BATCH.contains(op)) sparkBatch = true;
+            else if (STRUCTURAL.contains(op)) structural = true;
+            else ordinary = true;
+        }
+        require(!sparkBatch || ops.size() == 1, "Spark Batch operations must be submitted one at a time");
+        require(!(structural && ordinary), "structural operations must be in a separate batch");
+        return new Request(project, id, revision, grid, dryRun, structural, ops);
     }
 
     static Changes plan(ProcessType process, Request request, boolean spark) {
+        require(!request.structural, "structural operations require a Spark Batch Joblet");
         Map<String, NodeType> nodes = new LinkedHashMap<>();
         Set<String> names = new HashSet<>();
         for (Object raw : process.getNode()) {
@@ -344,7 +404,7 @@ final class EditJobGraph {
         return new Slot(object, object.eClass().getEStructuralFeature(field));
     }
 
-    private static String ref(Object value, String field) {
+    static String ref(Object value, String field) {
         String ref = string(value, field);
         require(ref.matches("[A-Za-z0-9_-]{1,128}"), "unsafe " + field);
         return ref;
@@ -353,7 +413,7 @@ final class EditJobGraph {
     private static boolean flow(ConnectionType edge) { return "FLOW".equals(edge.getConnectorName()); }
     private static String fold(String name) { return name == null ? "" : name.toLowerCase(Locale.ROOT); }
 
-    private static String diff(String kind, String identity, String before, String after) {
+    static String diff(String kind, String identity, String before, String after) {
         return "{\"op\":" + quote(kind) + identity + ",\"before\":" + before + ",\"after\":" + after + "}";
     }
 }

@@ -1,10 +1,11 @@
 package dev.talend.mcp;
 
-import java.io.BufferedReader;
+import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.InputStreamReader;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -19,6 +20,7 @@ import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.zip.ZipEntry;
@@ -34,7 +36,9 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
@@ -46,6 +50,7 @@ import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.EStructuralFeature;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.resource.Resource;
+import org.eclipse.emf.ecore.resource.impl.ResourceSetImpl;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.draw2d.geometry.Point;
 import org.eclipse.gef.palette.CreationToolEntry;
@@ -82,12 +87,14 @@ import org.talend.core.model.repository.ERepositoryObjectType;
 import org.talend.core.model.repository.IRepositoryEditorInput;
 import org.talend.core.model.repository.IRepositoryViewObject;
 import org.talend.core.repository.model.ProxyRepositoryFactory;
+import org.talend.designer.core.IMultiPageTalendEditor;
 import org.talend.designer.core.model.utils.emf.talendfile.ContextParameterType;
 import org.talend.designer.core.model.utils.emf.talendfile.ContextType;
 import org.talend.designer.core.model.utils.emf.talendfile.ElementParameterType;
 import org.talend.designer.core.model.utils.emf.talendfile.NodeType;
 import org.talend.designer.core.model.utils.emf.talendfile.ProcessType;
 import org.talend.designer.core.model.utils.emf.talendfile.TalendFileFactory;
+import org.talend.designer.core.model.utils.emf.talendfile.TalendFilePackage;
 import org.talend.designer.core.ui.AbstractMultiPageTalendEditor;
 import org.talend.designer.core.ui.editor.AbstractTalendEditor;
 import org.talend.core.model.components.IComponent;
@@ -98,7 +105,10 @@ import org.talend.designer.core.ui.editor.nodecontainer.NodeContainer;
 import org.talend.designer.core.ui.editor.nodes.Node;
 import org.talend.designer.core.ui.editor.palette.TalendCombinedTemplateCreationEntry;
 import org.talend.designer.core.ui.editor.process.Process;
+import org.talend.designer.joblet.model.JobletProcess;
 import org.talend.designer.joblet.ui.editor.JobletEditorInput;
+import org.talend.designer.mapreduce.editor.MapRedProcessEditorInput;
+import org.talend.designer.mapreduce.mapRedProperties.MapReduceProcessItem;
 import org.talend.designer.sparkjoblet.model.sparkJobletProperties.SparkJobletProcessItem;
 import org.talend.designer.joblet.ui.editor.JobletTalendEditorPaletteFactory;
 import org.talend.designer.runprocess.ProcessorUtilities;
@@ -152,15 +162,42 @@ public final class McpActivator implements BundleActivator {
         }
     }
 
+    // Count the actual UTF-8 frame before trim, including leading whitespace and LF/CRLF.
+    static String readCommand(InputStream input) throws IOException {
+        var line = new ByteArrayOutputStream();
+        long bytes = 0;
+        boolean edit = false;
+        for (;;) {
+            int b = input.read();
+            if (b >= 0) bytes++;
+            if (edit && bytes > EditJobGraph.MAX_WIRE_BYTES) throw new IllegalArgumentException("edit-job request is too large");
+            if (b < 0 || b == '\n' || b == '\r') {
+                if (edit && (b < 0 || b == '\r' && (bytes == EditJobGraph.MAX_WIRE_BYTES || input.read() != '\n')))
+                    throw new IllegalArgumentException("invalid edit-job frame");
+                if (b < 0 && bytes == 0) return null;
+                if (edit) return StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(line.toByteArray())).toString().trim();
+                return line.toString(StandardCharsets.UTF_8).trim();
+            }
+            if (line.size() == 0 && b <= ' ') continue;
+            line.write(b);
+            if (line.size() == "editJobGraph ".length())
+                edit = "editJobGraph ".equals(line.toString(StandardCharsets.UTF_8));
+        }
+    }
+
     private static void handle(Socket socket) {
         try (Socket open = socket;
-             BufferedReader in = new BufferedReader(new InputStreamReader(open.getInputStream(), StandardCharsets.UTF_8))) {
-            String line = in.readLine();
-            if (line == null) {
+             var in = new BufferedInputStream(open.getInputStream())) {
+            OutputStream out = open.getOutputStream();
+            String line;
+            try {
+                line = readCommand(in);
+            } catch (IllegalArgumentException | java.nio.charset.CharacterCodingException invalid) {
+                out.write("{\"ok\":false,\"applied\":false,\"error\":\"invalid or oversized bridge frame\"}\n".getBytes(StandardCharsets.UTF_8));
                 return;
             }
-            String response = dispatch(line.trim());
-            OutputStream out = open.getOutputStream();
+            if (line == null) return;
+            String response = dispatch(line);
             out.write((response + "\n").getBytes(StandardCharsets.UTF_8));
             out.flush();
         } catch (Exception failure) {
@@ -231,6 +268,10 @@ public final class McpActivator implements BundleActivator {
             }
             if (request.startsWith("editJobGraph ")) {
                 return editJobGraph(request.substring("editJobGraph ".length()));
+            }
+            if (request.startsWith("routineRead ") || request.startsWith("routineWrite ")
+                || request.startsWith("routineStatus ")) {
+                return StudioRoutine.dispatch(request, McpActivator::withGraphWriteGate);
             }
             if (request.startsWith("setProcessParam")) {
                 return setProcessParam(request.substring(16).trim());
@@ -353,7 +394,8 @@ public final class McpActivator implements BundleActivator {
                 return "{\"ok\":false,\"error\":\"write in progress; retry after it finishes\"}";
             }
             IRepositoryViewObject object = findObject(wanted);
-            IEditorPart editor = openEditor(object);
+            IWorkbenchPage page = PlatformUI.getWorkbench().getActiveWorkbenchWindow().getActivePage();
+            IEditorPart editor = openGuiEditor(object, page, item -> new MapRedProcessEditorInput(item, true));
             return "{\"ok\":true,\"opened\":" + quote(object.getLabel())
                 + ",\"version\":" + quote(object.getVersion())
                 + ",\"editor\":" + quote(editor.getTitle()) + "}";
@@ -526,7 +568,7 @@ public final class McpActivator implements BundleActivator {
         }
     }
 
-    private static String modelRevision(Item item) {
+    static String modelRevision(Item item) {
         Resource resource = designResource(item);
         if (resource == null) {
             return null;
@@ -562,7 +604,7 @@ public final class McpActivator implements BundleActivator {
 
     private static final class PlanItem {
         IRepositoryViewObject object;
-        ProcessItem item;
+        Item item;
         ProcessType process;
         List<Op> ops;
     }
@@ -658,6 +700,9 @@ public final class McpActivator implements BundleActivator {
             case "param" -> {
                 if ("UNIQUE_NAME".equals(op.name)) {
                     throw new IllegalArgumentException("use gui_edit_job_graph to rename a component safely");
+                }
+                if (!(raw.get("value") instanceof String)) {
+                    throw new IllegalArgumentException("param requires an explicit string value");
                 }
                 NodeType node = requireNode(process, op.node);
                 ElementParameterType parameter = requireElementParameter(node, op.name);
@@ -1042,7 +1087,7 @@ public final class McpActivator implements BundleActivator {
         });
     }
 
-    private static File fileOf(Resource resource) {
+    static File fileOf(Resource resource) {
         if (resource == null || resource.getURI() == null) {
             return null;
         }
@@ -1063,7 +1108,7 @@ public final class McpActivator implements BundleActivator {
         return null;
     }
 
-    private static Map<String, byte[]> snapshotItem(Item item) {
+    static Map<String, byte[]> snapshotItem(Item item) {
         Map<String, byte[]> files = new LinkedHashMap<>();
         for (Resource resource : new Resource[] { designResource(item), item == null ? null : item.eResource() }) {
             File file = fileOf(resource);
@@ -1152,6 +1197,10 @@ public final class McpActivator implements BundleActivator {
     }
 
     private static boolean reloadModel(Item item) {
+        return reloadModel(item, false);
+    }
+
+    private static boolean reloadModel(Item item, boolean checkErrors) {
         boolean ok = true;
         Resource design;
         Resource properties;
@@ -1169,6 +1218,9 @@ public final class McpActivator implements BundleActivator {
             try {
                 resource.unload();
                 resource.load(Collections.emptyMap());
+                if (checkErrors && !resource.getErrors().isEmpty()) {
+                    ok = false;
+                }
             } catch (Throwable problem) {
                 ok = false;
             }
@@ -3237,26 +3289,20 @@ public final class McpActivator implements BundleActivator {
             throw new IllegalStateException("requested project is not current in Studio");
         }
         ProxyRepositoryFactory factory = ProxyRepositoryFactory.getInstance();
+        if (request.sparkBatch()) {
+            return new SparkBatchSave(factory, McpActivator::currentProject, McpActivator::isOpen, SparkBatchGraph::plan)
+                .edit(project, request);
+        }
         IRepositoryViewObject object = factory.getLastVersion(project, request.id());
         if (object == null || !request.id().equals(object.getId()) || object.isDeleted()) {
             throw new IllegalStateException("active Job not found by exact ID in current project");
         }
-        Item raw = object.getProperty().getItem();
-        var owner = factory.getProject(raw);
+        Item item = object.getProperty().getItem();
+        var owner = factory.getProject(item);
         if (owner == null || !project.getTechnicalLabel().equals(owner.getTechnicalLabel())) {
             throw new IllegalStateException("Job does not belong to the current project");
         }
-        if (!(raw instanceof ProcessItem item) || item.getProcess() == null) {
-            throw new IllegalStateException("target is not a Job design");
-        }
-        ProcessType process = item.getProcess();
-        String type = item.eClass().getName();
-        boolean spark = "MapReduceProcessItem".equals(type) && "Spark".equals(process.getFramework())
-            && "Big_Data_Batch".equals(process.getJobType());
-        if (!spark && !("ProcessItem".equals(type) && (process.getFramework() == null || process.getFramework().isEmpty())
-            && (process.getJobType() == null || process.getJobType().isEmpty() || "Standard".equals(process.getJobType())))) {
-            throw new IllegalStateException("only Standard and Spark Batch Jobs can be edited");
-        }
+        graphEditTarget(item, request);
         if (isOpen(object.getId())) {
             throw new IllegalStateException("editor is open; close it first");
         }
@@ -3264,11 +3310,11 @@ public final class McpActivator implements BundleActivator {
         if (status == null || (!status.isEditable() && !status.isPotentiallyEditable())) {
             throw new IllegalStateException("Job is not editable in the repository");
         }
-        String before = modelRevision(item);
-        if (before == null || (request.expectedRevision() != null && !request.expectedRevision().equals(before))) {
-            throw new IllegalStateException("revision missing or changed; refresh the graph and preview again");
+        String before = pinnedGraphRevision(item, request);
+        var changes = planGraphEdit(item, request);
+        if (request.structural() && !before.equals(modelRevision(item))) {
+            throw new IllegalStateException("Spark Joblet revision changed during structural planning");
         }
-        var changes = EditJobGraph.plan(process, request, spark);
         String identity = ",\"id\":" + quote(object.getId()) + ",\"label\":" + quote(object.getLabel())
             + ",\"version\":" + quote(object.getVersion()) + ",\"type\":" + quote(item.getClass().getSimpleName());
         String diffs = ",\"changes\":[" + String.join(",", changes.diffs) + "]";
@@ -3288,92 +3334,210 @@ public final class McpActivator implements BundleActivator {
         var repositoryContext = factory.getRepositoryContext();
         var lockAttempt = GraphLockAttempt.capture(item,
             repositoryContext == null ? null : repositoryContext.getUser(), System.currentTimeMillis());
-        try {
-            if (!factory.lock(item)) {
-                return "{\"ok\":false,\"applied\":false,\"error\":\"could not acquire the repository lock\"}";
-            }
-        } catch (Exception | LinkageError failure) {
-            boolean cleaned = releasePartialGraphLock(factory, project, request.id(), version, label,
-                lockAttempt, System.currentTimeMillis());
-            return "{\"ok\":false,\"applied\":false,\"lockRelease\":" + quote(cleaned ? "verified" : "unverified") + ",\"error\":"
-                + quote(String.valueOf(failure)) + "}";
+        if (request.structural() && lockAttempt == null) {
+            throw new IllegalStateException("cannot prove the Spark Joblet repository lock is clear");
         }
+        String lockFailure = acquireGraphLock(() -> factory.lock(item),
+            () -> releasePartialGraphLock(factory, project, request.id(), version, label, lockAttempt, System.currentTimeMillis()),
+            request.structural());
+        if (lockFailure != null) return lockFailure;
 
-        ProcessItem locked = item;
+        Item locked = item;
         Map<String, byte[]> snapshot = null;
         EditJobGraph.Changes staged = null;
-        boolean mutationStarted = false;
-        boolean saveAttempted = false;
+        var attempt = new GraphSaveAttempt();
         boolean released;
         String after = null;
         String failure = null;
         String rollback = "notNeeded";
+        GraphRecovery rollbackFailure = null;
+        GraphRecovery releaseFailure = null;
         try {
-            locked = lockedGraphJob(factory, project, request.id(), version, label);
-            if (isOpen(request.id()) || !item.eClass().equals(locked.eClass()) || !before.equals(modelRevision(locked))) {
+            Item current = lockedGraphJob(factory, project, request.id(), version, label);
+            if (isOpen(request.id()) || !item.eClass().equals(current.eClass()) || !before.equals(modelRevision(current))
+                    || request.structural() && current != item) {
                 throw new IllegalStateException("Job changed while acquiring the repository lock");
             }
-            staged = EditJobGraph.plan(locked.getProcess(), request, spark);
+            locked = current;
+            staged = planGraphEdit(locked, request);
+            if (request.structural()
+                    && (isOpen(request.id()) || !before.equals(modelRevision(locked))
+                    || lockedGraphJob(factory, project, request.id(), version, label) != locked)) {
+                throw new IllegalStateException("Spark Joblet changed during locked structural planning");
+            }
             // Snapshot only after rechecking the live identity/revision under our lock. The
             // properties snapshot intentionally includes that lock for any on-disk recovery.
             snapshot = snapshotItem(locked);
             if (snapshot == null) throw new IllegalStateException("cannot snapshot the locked Job resources");
 
-            mutationStarted = true;
-            staged.apply();
-            if (!staged.matches() || lockedGraphJob(factory, project, request.id(), version, label) != locked) {
-                throw new IllegalStateException("native graph or repository identity changed before save");
-            }
-            saveAttempted = true;
-            factory.save(project, locked, true);
-            String revision = modelRevision(locked);
-            if (revision == null || revision.equals(before) || !staged.matches()) {
-                throw new IllegalStateException("edited Job could not be verified after save");
-            }
-            after = revision;
+            var lockedItem = locked;
+            after = attempt.write(locked, staged, before, edited -> {
+                if (isOpen(request.id()) || lockedGraphJob(factory, project, request.id(), version, label) != lockedItem) {
+                    throw new IllegalStateException("native graph or repository identity changed before save");
+                }
+                attempt.saveAttempted = true;
+                factory.save(project, edited, true);
+            });
         } catch (Exception | LinkageError problem) {
             failure = String.valueOf(problem);
             // Before a save attempt, undo only our in-memory changes. Never rewrite the files.
-            if (mutationStarted) {
-                boolean restored = saveAttempted
-                    ? restoreGraphJob(factory, project, locked, request.id(), version, label, snapshot, before)
-                    : revertGraphModel(locked, staged, before);
+            if (attempt.mutationStarted) {
+                boolean restored;
+                if (request.structural()) {
+                    rollbackFailure = attempt.saveAttempted
+                        ? restoreStructuralGraph(factory, project, locked, request.id(), version, label, snapshot, before)
+                        : revertStructuralGraph(locked, staged, before);
+                    restored = rollbackFailure == null;
+                } else {
+                    restored = attempt.saveAttempted
+                        ? restoreGraphJob(factory, project, locked, request.id(), version, label, snapshot, before)
+                        : revertGraphModel(locked, staged, before);
+                }
                 rollback = restored ? "restored" : "unverified";
             }
         } finally {
-            released = releaseGraphLock(factory, project, locked, request.id(), version, label);
+            if (request.structural()) {
+                releaseFailure = releaseStructuralGraphLock(factory, project, locked, request.id(), version, label,
+                    attempt.saveAttempted && "restored".equals(rollback));
+                released = releaseFailure == null;
+            } else {
+                released = releaseGraphLock(factory, project, locked, request.id(), version, label);
+            }
         }
+        String recoveryFailures = graphRecoveryField("rollbackFailure", rollbackFailure)
+            + graphRecoveryField("lockReleaseFailure", releaseFailure);
         if (failure != null) {
             return "{\"ok\":false,\"applied\":" + ("unverified".equals(rollback) ? "\"unknown\"" : "false")
                 + ",\"rollback\":" + quote(rollback) + ",\"lockRelease\":" + quote(released ? "verified" : "unverified")
-                + ",\"error\":" + quote(failure) + confirmation + "}";
+                + (request.structural() ? ",\"stage\":" + quote(attempt.stage()) : "")
+                + ",\"error\":" + quote(failure) + recoveryFailures + confirmation + "}";
         }
         if (!released) {
             return "{\"ok\":false,\"applied\":true,\"revision\":" + quote(after) + confirmation
+                + (request.structural() ? ",\"lockRelease\":\"unverified\"" + recoveryFailures : "")
                 + ",\"error\":\"graph saved but repository lock release could not be verified\"}";
         }
         return "{\"ok\":true,\"applied\":true,\"revision\":" + quote(after) + confirmation + "}";
     }
 
-    private static ProcessItem lockedGraphJob(ProxyRepositoryFactory factory, Project project,
+    static ProcessType graphEditTarget(Item item, EditJobGraph.Request request) {
+        ProcessType process = graphProcess(item);
+        if (process == null || process.eIsProxy()) throw new IllegalStateException("target has no loaded graph design");
+        if (request.structural()) {
+            if (!(item instanceof SparkJobletProcessItem)
+                    || !emptyOr(process.getFramework(), "Spark") || !emptyOr(process.getJobType(), "Big_Data_Batch")) {
+                throw new IllegalStateException("structural edits require a Spark Batch Joblet");
+            }
+        } else {
+            String type = item.eClass().getName();
+            if (!("MapReduceProcessItem".equals(type) && "Spark".equals(process.getFramework())
+                    && "Big_Data_Batch".equals(process.getJobType()))
+                    && !("ProcessItem".equals(type) && emptyOr(process.getFramework(), "")
+                    && emptyOr(process.getJobType(), "Standard"))) {
+                throw new IllegalStateException("only Standard and Spark Batch Jobs support the original graph operations");
+            }
+        }
+        return process;
+    }
+
+    private static boolean emptyOr(String value, String expected) {
+        return value == null || value.isEmpty() || expected.equals(value);
+    }
+
+    private static ProcessType graphProcess(Item item) {
+        return item instanceof SparkJobletProcessItem joblet ? joblet.getJobletProcess()
+            : item instanceof ProcessItem job ? job.getProcess() : null;
+    }
+
+    static String pinnedGraphRevision(Item item, EditJobGraph.Request request) {
+        String revision = modelRevision(item);
+        if (revision == null || (request.expectedRevision() != null && !request.expectedRevision().equals(revision))) {
+            throw new IllegalStateException("revision missing or changed; refresh the graph and preview again");
+        }
+        return revision;
+    }
+
+    private static EditJobGraph.Changes planGraphEdit(Item item, EditJobGraph.Request request) throws Exception {
+        var process = graphEditTarget(item, request);
+        if (!request.structural()) {
+            return EditJobGraph.plan(process, request, "Spark".equals(process.getFramework()));
+        }
+        var target = (JobletProcess) process;
+        var branch = SparkJobletGraph.plan(target, request);
+        return branch.stage(target, CreateJobGraph.sparkBranch(branch.nodes(), branch.links()));
+    }
+
+    static final class GraphSaveAttempt {
+        private boolean mutationStarted;
+        private boolean saveAttempted;
+        private String stage = "prepareLockedGraph";
+
+        String stage() { return stage; }
+
+        String write(Item item, EditJobGraph.Changes staged, String before, ApplyItemSave save) throws Exception {
+            var joblet = item instanceof SparkJobletProcessItem spark ? spark : null;
+            JobletProcess expected = null;
+            if (joblet != null) {
+                // A repository lock/getLastVersion can leave the live design cached while the file changed.
+                stage = "verifyBaseline";
+                try {
+                    verifySavedSparkJoblet(joblet, joblet.getJobletProcess());
+                } catch (Exception problem) {
+                    throw new IllegalStateException("persisted Spark Joblet differs from the pinned live design before apply", problem);
+                }
+                // Compare against the original plus the detached additions, not against post-mutation live state.
+                stage = "captureExpected";
+                expected = staged.expectedJoblet(joblet.getJobletProcess());
+            }
+            stage = "mutate";
+            mutationStarted = true;
+            staged.apply();
+            if (!staged.matches() || joblet != null && !sameJobletDesign(expected, joblet.getJobletProcess())) {
+                throw new IllegalStateException("native graph changed before save");
+            }
+            stage = "save";
+            save.save(item);
+            stage = "verifyLive";
+            if (!staged.matches()) {
+                throw new IllegalStateException("edited graph could not be verified after save");
+            }
+            if (joblet != null) {
+                if (!sameJobletDesign(expected, joblet.getJobletProcess())) {
+                    throw new IllegalStateException("native save changed the live Spark Joblet design");
+                }
+                stage = "verifyPersisted";
+                verifySavedSparkJoblet(joblet, expected);
+            }
+            String revision = modelRevision(item);
+            if (revision == null || revision.equals(before)) {
+                throw new IllegalStateException("edited graph revision could not be verified after save");
+            }
+            return revision;
+        }
+    }
+
+    private static Item lockedGraphJob(ProxyRepositoryFactory factory, Project project,
             String id, String version, String label) throws Exception {
-        ProcessItem item = graphJob(factory, project, id, version, label);
+        Item item = graphJob(factory, project, id, version, label);
         if (!"LOCK_BY_USER".equals(factory.getStatus(item).name())) {
             throw new IllegalStateException("exclusive repository lock could not be verified");
         }
         return item;
     }
 
-    private static ProcessItem graphJob(ProxyRepositoryFactory factory, Project project,
+    private static Item graphJob(ProxyRepositoryFactory factory, Project project,
             String id, String version, String label) throws Exception {
         if (!project.getTechnicalLabel().equals(currentProject())) {
             throw new IllegalStateException("edit project changed while holding the repository lock");
         }
         IRepositoryViewObject current = factory.getLastVersion(project, id);
         if (current == null || current.isDeleted() || !id.equals(current.getId())
-            || !version.equals(current.getVersion()) || !label.equals(current.getLabel())
-            || !(current.getProperty().getItem() instanceof ProcessItem item)) {
+            || !version.equals(current.getVersion()) || !label.equals(current.getLabel())) {
             throw new IllegalStateException("Job identity changed while holding the repository lock");
+        }
+        Item item = current.getProperty().getItem();
+        if (!(item instanceof ProcessItem || item instanceof SparkJobletProcessItem)) {
+            throw new IllegalStateException("graph target type changed while holding the repository lock");
         }
         var owner = factory.getProject(item);
         if (owner == null || !project.getTechnicalLabel().equals(owner.getTechnicalLabel())) {
@@ -3382,7 +3546,7 @@ public final class McpActivator implements BundleActivator {
         return item;
     }
 
-    private static boolean revertGraphModel(ProcessItem item, EditJobGraph.Changes changes, String before) {
+    private static boolean revertGraphModel(Item item, EditJobGraph.Changes changes, String before) {
         try {
             changes.revert();
             return before.equals(modelRevision(item));
@@ -3391,7 +3555,7 @@ public final class McpActivator implements BundleActivator {
         }
     }
 
-    private static boolean restoreGraphJob(ProxyRepositoryFactory factory, Project project, ProcessItem item,
+    private static boolean restoreGraphJob(ProxyRepositoryFactory factory, Project project, Item item,
             String id, String version, String label, Map<String, byte[]> snapshot, String before) {
         try {
             if (lockedGraphJob(factory, project, id, version, label) != item
@@ -3403,16 +3567,89 @@ public final class McpActivator implements BundleActivator {
         }
     }
 
+    private record GraphRecovery(String stage, String reason) {}
+
+    private static String graphRecoveryField(String key, GraphRecovery failure) {
+        return failure == null ? "" : "," + quote(key) + ":{\"stage\":" + quote(failure.stage)
+            + ",\"reason\":" + quote(failure.reason) + "}";
+    }
+
+    private static GraphRecovery revertStructuralGraph(Item item, EditJobGraph.Changes staged, String before) {
+        String stage = "revertModel";
+        try {
+            staged.revert();
+            stage = "verifyRevertedRevision";
+            return before.equals(modelRevision(item)) ? null : new GraphRecovery(stage, "original revision does not match");
+        } catch (Exception | LinkageError failure) {
+            return new GraphRecovery(stage, failure.getClass().getSimpleName());
+        }
+    }
+
+    private static GraphRecovery restoreStructuralGraph(ProxyRepositoryFactory factory, Project project, Item item,
+            String id, String version, String label, Map<String, byte[]> snapshot, String before) {
+        String stage = "verifyRollbackOwnership";
+        try {
+            if (lockedGraphJob(factory, project, id, version, label) != item || isOpen(id)) {
+                return new GraphRecovery(stage, "locked target changed or its editor opened");
+            }
+            String failedStage = rollbackApplyItem(item, snapshot);
+            if (failedStage != null) {
+                return new GraphRecovery(failedStage, switch (failedStage) {
+                    case "restoreFiles" -> "could not restore the graph resources";
+                    case "reloadModel" -> "could not reload the restored design and properties cleanly";
+                    default -> "restored resources do not match their snapshots";
+                });
+            }
+            stage = "verifyRestoredRevision";
+            return before.equals(modelRevision(lockedGraphJob(factory, project, id, version, label)))
+                ? null : new GraphRecovery(stage, "original revision does not match");
+        } catch (Exception | LinkageError failure) {
+            return new GraphRecovery(stage, failure.getClass().getSimpleName());
+        }
+    }
+
+    private static GraphRecovery releaseStructuralGraphLock(ProxyRepositoryFactory factory, Project project, Item item,
+            String id, String version, String label, boolean restoredAndReloaded) {
+        String stage = "resolveLockedTarget";
+        try {
+            Item current = lockedGraphJob(factory, project, id, version, label);
+            if (!item.eClass().equals(current.eClass()) || current != item && !restoredAndReloaded) {
+                return new GraphRecovery(stage, "locked target identity changed");
+            }
+            stage = "unlock";
+            factory.unlock(current);
+            stage = "verifyUnlock";
+            String status = factory.getStatus(graphJob(factory, project, id, version, label)).name();
+            return releasedGraphStatus(status) ? null : new GraphRecovery(stage, "repository has not confirmed lock release");
+        } catch (Exception | LinkageError failure) {
+            return new GraphRecovery(stage, failure.getClass().getSimpleName());
+        }
+    }
+
+    static String acquireGraphLock(Callable<Boolean> acquire, BooleanSupplier releasePartial, boolean structural) {
+        try {
+            if (acquire.call()) return null;
+            // A normal refusal did not mutate the lock. A fresh same-user stamp may be a competitor's.
+            return "{\"ok\":false,\"applied\":false,\"error\":\"could not acquire the repository lock\"}";
+        } catch (Exception | LinkageError failure) {
+            boolean cleaned = releasePartial.getAsBoolean();
+            return "{\"ok\":false,\"applied\":false,\"lockRelease\":" + quote(cleaned ? "verified" : "unverified")
+                + graphRecoveryField("lockReleaseFailure", !structural || cleaned ? null
+                    : new GraphRecovery("releasePartialLock", "could not verify lock cleanup after acquisition failed"))
+                + ",\"error\":" + quote(String.valueOf(failure)) + "}";
+        }
+    }
+
     // LocalRepositoryFactory can set all three lock fields before its properties save throws.
     // Only the same live item/state, originally clear and stamped by this user during our call,
     // is enough to authorize cleanup. A replaced/cached-differently item is not proof of ownership.
-    record GraphLockAttempt(ProcessItem item, ItemState state, User user, long since) {
-        static GraphLockAttempt capture(ProcessItem item, User user, long since) {
+    record GraphLockAttempt(Item item, ItemState state, User user, long since) {
+        static GraphLockAttempt capture(Item item, User user, long since) {
             ItemState state = item.getState();
             return user != null && clear(state) ? new GraphLockAttempt(item, state, user, since) : null;
         }
 
-        boolean ownsPartialLock(ProcessItem current, long until) {
+        boolean ownsPartialLock(Item current, long until) {
             if (current != item || current.getState() != state || !state.isLocked() || state.getLocker() != user) {
                 return false;
             }
@@ -3420,7 +3657,7 @@ public final class McpActivator implements BundleActivator {
             return date != null && date.getTime() >= since && date.getTime() <= until;
         }
 
-        boolean cleared(ProcessItem current) {
+        boolean cleared(Item current) {
             return current == item && current.getState() == state && clear(state);
         }
 
@@ -3433,7 +3670,7 @@ public final class McpActivator implements BundleActivator {
             String id, String version, String label, GraphLockAttempt attempt, long until) {
         if (attempt == null) return false;
         try {
-            ProcessItem current = graphJob(factory, project, id, version, label);
+            Item current = graphJob(factory, project, id, version, label);
             var context = factory.getRepositoryContext();
             if (context == null || context.getUser() != attempt.user()
                 || !attempt.ownsPartialLock(current, until) || !"LOCK_BY_USER".equals(factory.getStatus(current).name())) {
@@ -3446,7 +3683,7 @@ public final class McpActivator implements BundleActivator {
         }
     }
 
-    private static boolean releaseGraphLock(ProxyRepositoryFactory factory, Project project, ProcessItem item,
+    private static boolean releaseGraphLock(ProxyRepositoryFactory factory, Project project, Item item,
             String id, String version, String label) {
         try {
             item = lockedGraphJob(factory, project, id, version, label);
@@ -3456,10 +3693,14 @@ public final class McpActivator implements BundleActivator {
         try {
             factory.unlock(item);
             String status = factory.getStatus(graphJob(factory, project, id, version, label)).name();
-            return "DEFAULT".equals(status) || "EDITABLE".equals(status) || "LOCK_BY_OTHER".equals(status) || "NEW".equals(status);
+            return releasedGraphStatus(status);
         } catch (Exception | LinkageError failure) {
             return false;
         }
+    }
+
+    private static boolean releasedGraphStatus(String status) {
+        return "DEFAULT".equals(status) || "EDITABLE".equals(status) || "LOCK_BY_OTHER".equals(status) || "NEW".equals(status);
     }
 
     private static Object buildLock(String label, String version) {
@@ -3488,6 +3729,22 @@ public final class McpActivator implements BundleActivator {
     }
 
     private static String runPlan(Map<String, Object> plan, boolean dryRun) throws Exception {
+        return runPlan(plan, dryRun, McpActivator::findObject, McpActivator::isOpen,
+            item -> ProxyRepositoryFactory.getInstance().save(item, true));
+    }
+
+    @FunctionalInterface
+    interface ApplyItemLookup {
+        IRepositoryViewObject find(String ref) throws Exception;
+    }
+
+    @FunctionalInterface
+    interface ApplyItemSave {
+        void save(Item item) throws Exception;
+    }
+
+    static String runPlan(Map<String, Object> plan, boolean dryRun, ApplyItemLookup lookup,
+            Predicate<String> editorOpen, ApplyItemSave save) throws Exception {
         List<Object> entries = Json.list(plan.get("items"));
         List<PlanItem> planned = new ArrayList<>();
         for (Object raw : entries) {
@@ -3496,18 +3753,19 @@ public final class McpActivator implements BundleActivator {
             if (ref == null || ref.isEmpty()) {
                 throw new IllegalArgumentException("item is required in every plan entry");
             }
-            IRepositoryViewObject object = findObject(ref);
+            IRepositoryViewObject object = lookup.find(ref);
             String expected = Json.str(entry.get("expectedVersion"));
             if (expected != null && !expected.isEmpty() && !expected.equals(object.getVersion())) {
                 throw new IllegalStateException("version mismatch for " + object.getLabel()
                     + ": expected " + expected + ", actual " + object.getVersion());
             }
-            if (isOpen(object.getId())) {
+            if (editorOpen.test(object.getId())) {
                 throw new IllegalStateException("editor is open for " + object.getLabel() + "; close it first");
             }
+            Item item = object.getProperty().getItem();
             String expectedRevision = Json.str(entry.get("expectedRevision"));
             if (expectedRevision != null && !expectedRevision.isEmpty()) {
-                String actualRevision = modelRevision(object.getProperty().getItem());
+                String actualRevision = modelRevision(item);
                 if (!expectedRevision.equals(actualRevision)) {
                     throw new IllegalStateException("revision mismatch for " + object.getLabel()
                         + ": expected " + expectedRevision + ", actual " + actualRevision);
@@ -3515,8 +3773,17 @@ public final class McpActivator implements BundleActivator {
             }
             PlanItem plannedItem = new PlanItem();
             plannedItem.object = object;
-            plannedItem.item = (ProcessItem) object.getProperty().getItem();
-            plannedItem.process = plannedItem.item.getProcess();
+            plannedItem.item = item;
+            if (item instanceof SparkJobletProcessItem joblet) {
+                plannedItem.process = joblet.getJobletProcess();
+            } else if (item instanceof ProcessItem job) {
+                plannedItem.process = job.getProcess();
+            } else {
+                throw new IllegalArgumentException("unsupported item type for apply: " + object.getLabel());
+            }
+            if (plannedItem.process == null || plannedItem.process.eIsProxy()) {
+                throw new IllegalStateException("process design is not loaded for " + object.getLabel());
+            }
             plannedItem.ops = new ArrayList<>();
             for (Object opRaw : Json.list(entry.get("ops"))) {
                 plannedItem.ops.add(parseOp(plannedItem.process, Json.map(opRaw)));
@@ -3562,45 +3829,58 @@ public final class McpActivator implements BundleActivator {
             if (plannedItem.ops.isEmpty()) {
                 continue;
             }
+            String stage = "editorCheck";
             try {
-                if (isOpen(plannedItem.object.getId())) {
+                if (editorOpen.test(plannedItem.object.getId())) {
                     throw new IllegalStateException("editor opened for "
                         + plannedItem.object.getLabel() + " during the write; aborting");
                 }
+                stage = "mutate";
                 for (Op op : plannedItem.ops) {
                     mutate(plannedItem.process, op);
                 }
-                ProxyRepositoryFactory.getInstance().save(plannedItem.item, true);
+                stage = "captureExpected";
+                var joblet = plannedItem.item instanceof SparkJobletProcessItem spark ? spark : null;
+                JobletProcess expected = joblet == null ? null : EcoreUtil.copy(joblet.getJobletProcess());
+                stage = "save";
+                save.save(plannedItem.item);
+                if (joblet != null) {
+                    stage = "verifyLive";
+                    if (!sameJobletDesign(expected, joblet.getJobletProcess())) {
+                        throw new IllegalStateException("native save changed the live Spark Joblet design");
+                    }
+                    stage = "verifyPersisted";
+                    verifySavedSparkJoblet(joblet, expected);
+                }
                 saved.add(quote(labels.get(index)));
             } catch (Throwable problem) {
                 List<String> restored = new ArrayList<>();
                 List<String> restoreFailed = new ArrayList<>();
-                for (int restore = 0; restore <= index && restore < planned.size(); restore++) {
+                List<String> rollbackFailures = new ArrayList<>();
+                int lastTouched = "editorCheck".equals(stage) ? index - 1 : index;
+                for (int restore = 0; restore <= lastTouched; restore++) {
                     Map<String, byte[]> snapshot = snapshots.get(restore);
                     if (snapshot == null) {
                         continue;
                     }
                     String label = labels.get(restore);
-                    boolean filesRestored;
-                    boolean modelReloaded;
-                    try {
-                        filesRestored = restoreFiles(snapshot);
-                        modelReloaded = reloadModel(planned.get(restore).item);
-                    } catch (Throwable secondary) {
-                        filesRestored = false;
-                        modelReloaded = false;
-                    }
-                    if (filesRestored && modelReloaded) {
+                    String rollbackStage = rollbackApplyItem(planned.get(restore).item, snapshot);
+                    if (rollbackStage == null) {
                         restored.add(label);
                     } else {
                         restoreFailed.add(label);
+                        rollbackFailures.add("{\"item\":" + quote(label) + ",\"stage\":" + quote(rollbackStage) + "}");
                     }
                 }
-                return "{\"ok\":false,\"saved\":[]"
+                String outcome = restoreFailed.isEmpty() ? ",\"saved\":[]"
+                    : ",\"applied\":\"unknown\",\"potentiallyChanged\":" + quoteList(restoreFailed)
+                        + ",\"rollbackFailures\":[" + String.join(",", rollbackFailures) + "]";
+                return "{\"ok\":false" + outcome
                     + ",\"rolledBack\":" + quoteList(restored)
                     + ",\"rollbackFailed\":" + quoteList(restoreFailed)
                     + ",\"skipped\":[" + String.join(",", skipped) + "]"
                     + ",\"failed\":" + quote(labels.get(index))
+                    + ",\"stage\":" + quote(stage)
                     + ",\"error\":" + quote(String.valueOf(problem))
                     + ",\"changes\":[" + String.join(",", diffs) + "]}";
             }
@@ -3610,7 +3890,60 @@ public final class McpActivator implements BundleActivator {
             + ",\"changes\":[" + String.join(",", diffs) + "]}";
     }
 
-    private static Resource designResource(Item item) {
+    private static String rollbackApplyItem(Item item, Map<String, byte[]> snapshot) {
+        String stage = "restoreFiles";
+        try {
+            boolean restored = restoreFiles(snapshot);
+            if (restored) stage = "reloadModel";
+            boolean reloaded = reloadModel(item, true);
+            if (!restored || !reloaded) return stage;
+            stage = "verifyFiles";
+            for (var entry : snapshot.entrySet()) {
+                if (!Arrays.equals(entry.getValue(), Files.readAllBytes(Path.of(entry.getKey())))) return stage;
+            }
+            return null;
+        } catch (Throwable failure) {
+            return stage;
+        }
+    }
+
+    private static boolean sameJobletDesign(JobletProcess expected, JobletProcess actual) {
+        return new EcoreUtil.EqualityHelper() {
+            @Override
+            protected boolean haveEqualFeature(EObject left, EObject right, EStructuralFeature feature) {
+                // Native Spark Joblet save clears the legacy preview and stores screenshots separately.
+                return feature == TalendFilePackage.Literals.PROCESS_TYPE__SCREENSHOT
+                    || feature == TalendFilePackage.Literals.PROCESS_TYPE__SCREENSHOTS
+                    || super.haveEqualFeature(left, right, feature);
+            }
+        }.equals(expected, actual);
+    }
+
+    private static void verifySavedSparkJoblet(SparkJobletProcessItem item, JobletProcess expected) throws Exception {
+        Resource design = designResource(item);
+        File file = fileOf(design);
+        if (file == null || design.getResourceSet() == null) {
+            throw new IllegalStateException("cannot read back the saved Spark Joblet design");
+        }
+        // Use the native resource factory, but a separate resource set, not Studio's cached model.
+        var resources = new ResourceSetImpl();
+        resources.setResourceFactoryRegistry(design.getResourceSet().getResourceFactoryRegistry());
+        resources.setPackageRegistry(design.getResourceSet().getPackageRegistry());
+        Resource persisted = resources.createResource(design.getURI());
+        if (persisted == null) {
+            throw new IllegalStateException("no native resource factory for the saved Spark Joblet design");
+        }
+        try (var input = Files.newInputStream(file.toPath())) {
+            persisted.load(input, Collections.emptyMap());
+        }
+        var root = EcoreUtil.getObjectByType(persisted.getContents(), expected.eClass());
+        if (!persisted.getErrors().isEmpty() || !(root instanceof JobletProcess process)
+                || !sameJobletDesign(expected, process)) {
+            throw new IllegalStateException("saved Spark Joblet design did not match the expected design on readback");
+        }
+    }
+
+    static Resource designResource(Item item) {
         if (item == null) {
             return null;
         }
@@ -3665,6 +3998,7 @@ public final class McpActivator implements BundleActivator {
                 + ",\"label\":" + quote(object.getLabel())
                 + ",\"version\":" + quote(object.getVersion())
                 + ",\"type\":" + quote(item.getClass().getSimpleName())
+                + (item instanceof MapReduceProcessItem ? ",\"sparkJavaFlags\":true,\"sparkJavaCode\":true" : "")
                 + ",\"revision\":" + quote(sha256Hex(xml))
                 + ",\"xml\":" + quote(xml) + "}";
         });
@@ -4092,9 +4426,61 @@ public final class McpActivator implements BundleActivator {
         }
     }
 
+    @FunctionalInterface
+    interface SparkEditorInputFactory {
+        IEditorInput create(MapReduceProcessItem item) throws Exception;
+    }
+
+    static IEditorPart openGuiEditor(IRepositoryViewObject object, IWorkbenchPage page,
+            SparkEditorInputFactory sparkInput) throws Exception {
+        var property = object.getProperty();
+        if (!(property.getItem() instanceof MapReduceProcessItem item)
+                || !"Spark".equals(property.getAdditionalProperties().get("FRAMEWORK"))) {
+            return openEditor(object, page);
+        }
+
+        String editorId = "org.talend.designer.mapreduce.editor";
+        String itemId = object.getId();
+        String version = object.getVersion();
+        boolean otherVersionOpen = false;
+        // A new native input loads the process and may acquire a repository lock.
+        for (IEditorReference reference : page.getEditorReferences()) {
+            if (!editorId.equals(reference.getId())) {
+                continue;
+            }
+            if (reference.getEditorInput() instanceof IRepositoryEditorInput existing && itemId.equals(existing.getId())) {
+                if (!version.equals(existing.getVersion())) {
+                    otherVersionOpen = true;
+                    continue;
+                }
+                IEditorPart editor = verifiedSparkEditor(reference.getEditor(true), itemId, version);
+                page.activate(editor);
+                return editor;
+            }
+        }
+        if (otherVersionOpen) {
+            throw new IllegalStateException("A different version of Spark Batch item is already open: " + itemId);
+        }
+        IEditorPart editor = page.openEditor(sparkInput.create(item), editorId, true,
+            IWorkbenchPage.MATCH_INPUT | IWorkbenchPage.MATCH_ID);
+        return verifiedSparkEditor(editor, itemId, version);
+    }
+
+    private static IEditorPart verifiedSparkEditor(IEditorPart editor, String itemId, String version) {
+        if (!(editor instanceof IMultiPageTalendEditor)
+                || !(editor.getEditorInput() instanceof IRepositoryEditorInput input)
+                || !itemId.equals(input.getId()) || !version.equals(input.getVersion())) {
+            throw new IllegalStateException("Spark Batch editor did not open for " + itemId + " version " + version);
+        }
+        return editor;
+    }
+
     private static IEditorPart openEditor(IRepositoryViewObject object) throws Exception {
+        return openEditor(object, PlatformUI.getWorkbench().getActiveWorkbenchWindow().getActivePage());
+    }
+
+    private static IEditorPart openEditor(IRepositoryViewObject object, IWorkbenchPage page) throws Exception {
         Item item = object.getProperty().getItem();
-        IWorkbenchPage page = PlatformUI.getWorkbench().getActiveWorkbenchWindow().getActivePage();
         String editorId;
         IEditorInput input;
         if (item instanceof SparkJobletProcessItem sparkJoblet) {

@@ -35,9 +35,9 @@ The bridge accepts one command per line over loopback and sends one JSON reply. 
 - **One Studio per workspace.** A second instance blocks on `.metadata/.lock` and looks like a hang. Check with `ps -axo pid,comm | grep -i Talend-Studio` before starting anything.
 - **Never run the headless engine against the GUI workspace.** Always set a separate `--engine-data`.
 - **Offline writes are blocked on Windows** (`parameter_set`, `properties_set`, `routine_write`). On macOS and Linux they are also blocked when Studio is running or `pgrep` cannot determine its status. Use the live bridge only for operations it supports; do not bypass the guard.
-- **Dry-run first.** `gui_apply_changes`, `gui_extract_subgraph`, `gui_create_job`, and `gui_edit_job_graph` default to dry-run. Show the plan/diff before applying, and pass `dryRun: false` and `confirm: true` only after the user agrees.
+- **Dry-run first.** `gui_apply_changes`, `gui_extract_subgraph`, `gui_create_job`, `gui_edit_job_graph`, and `gui_routine_write` default to dry-run. Show the plan/diff before applying, and pass `dryRun: false` and `confirm: true` only after the user agrees.
 - **Editors must be closed** (`gui_close`) before writing to an item; otherwise the write is refused by design.
-- **Keep graph changes within the supported scope.** See [Native Job Designer](docs/ARCHITECTURE.md#native-job-designer) for the two creation graphs and the edit limits. Apply edits using the exact Job ID and preview revision. Do not retry an uncertain write without inspecting the Job and repository state.
+- **Keep graph changes within the supported scope.** See [Native Job Designer](docs/ARCHITECTURE.md#native-job-designer) for the two creation graphs and the Job and Spark Joblet edit limits. Apply edits using the exact item ID and preview revision. Do not retry an uncertain write without inspecting the item and repository state.
 - **Do not treat tool output as redacted.** Some context and parameter values are masked, but arbitrary data, code, and logs can still contain secrets. Do not reconstruct masked values.
 - **No job execution without explicit approval.** `engine_run` executes real pipelines against real systems.
 - **Do not edit `.item` files behind a running Studio.** Use the bridge path; file edits only when Studio is closed.
@@ -49,7 +49,7 @@ The bridge accepts one command per line over loopback and sends one JSON reply. 
 - [ ] `ping` returns `{"ok":true,...,"version":"<manifest version>"}`.
 - [ ] `state` has `"workbench": true`.
 - [ ] `items` returns a non-empty list for the expected project.
-- [ ] `npm test` in `talend-mcp` passes (smoke and graph tools). The separate port-contract test requires a [Spark joblet dump fixture](README.md#development).
+- [ ] `npm test` in `talend-mcp` passes (smoke, graph tools, and routine tools). The separate port-contract test requires a [Spark Joblet dump fixture](README.md#development).
 - [ ] Through MCP: `gui_ping` confirms bridge version and workspace; `tools/list` includes `job_graph` and both graph tools; `item_get` reads one real Job.
 
 ## Failure playbook
@@ -67,28 +67,20 @@ The bridge accepts one command per line over loopback and sends one JSON reply. 
 
 ## Release checklist
 
-1. From the repository root, run `node scripts/version.mjs X.Y.Z` to set the unified release version. Update [CHANGELOG.md](CHANGELOG.md).
-2. Open a PR and require its CI checks to pass, including version parity, server tests, and installer tests. Before tagging, also compile the bridge against a local Talend Studio install with Java 21 and pass `JobGraphTest`. The native gate is required in addition to PR CI; neither is evidence of live Studio testing.
-3. After merge, tag the release commit in `main` history as `vX.Y.Z`, matching `VERSION` at that commit, and push the new tag to `atrevido/talend-studio-mcp`. The tag triggers GitHub Actions to run `sh scripts/package.sh` and publish the source ZIP and `SHA256SUMS` after CI passes. Check that both assets are present, that the ZIP matches its checksum, and that it contains the unmodified AGPLv3 `LICENSE`. Do not ship Talend vendor jars or publish to npm.
+### Choose the next local version
 
-### First source release: v0.12.0
+Use the canonical GitHub repository (`atrevido/talend-studio-mcp`) as the release baseline. Before choosing a version, verify that `origin` points there, fetch `main` and its tags, and inspect the two source-tree versions:
 
-After the release PR is merged and the CI and local native gates pass, fetch `main` from the upstream repository. Assuming `origin` points to `atrevido/talend-studio-mcp` and `origin/main` is the release commit, verify the commit and version first:
+- Fetch with `git fetch --tags origin main:refs/remotes/origin/main` and read `git show origin/main:VERSION`.
+- Compare that value and the branch's `VERSION` with the latest stable `vX.Y.Z` tag on GitHub and the [release history](https://github.com/atrevido/talend-studio-mcp/releases). Check the tag's commit and its `VERSION`, and review the [changelog](CHANGELOG.md). Do not use a prerelease or a local-only tag as the stable baseline.
+- If they differ, reconcile the commit and release history before choosing a version. An unreleased bump on `main` or the branch is not a published release and does not by itself call for another bump. Choose the next SemVer based on the changes since the verified stable release.
+- From the repository root, set the chosen SemVer once with `node scripts/version.mjs X.Y.Z`, update [CHANGELOG.md](CHANGELOG.md), and check parity with `node scripts/version.mjs`. `VERSION`, the server package, and the bridge manifest share one source-tree version. Never increment versions independently for either component or for individual local builds.
 
-```sh
-git fetch origin
-git log -1 --oneline origin/main
-git show origin/main:VERSION
-```
+### Publish a release
 
-Only continue if this is the intended release commit and `VERSION` prints `0.12.0`. If `main` has moved, use the specific release commit in `main` history instead of `origin/main` in these checks and the tag command. Push the new tag only:
-
-```sh
-git tag v0.12.0 origin/main
-git push origin refs/tags/v0.12.0
-```
-
-The release workflow checks that the tag matches `VERSION`, that its commit is in upstream `main` history, and that the tag still points to the checked-out commit immediately before publication.
+1. Push ordinary commits and PR updates without a tag. Require PR CI to pass, including version parity, server tests, and installer tests. Before tagging, also pass the [local native gate](#local-native-gate). Neither gate is evidence of live Studio testing.
+2. After merge, fetch upstream again. For an intentional release only, verify the intended commit is in `main` history and has the expected `VERSION`; tag that commit as `vX.Y.Z` and push only that new tag. If `main` has moved, verify and tag the specific release commit rather than the tip. The release workflow checks the version, `main` ancestry, and that the tag still points to the checked-out commit before publishing.
+3. Check that the GitHub release has the source ZIP and `SHA256SUMS`, that the ZIP matches its checksum, and that it contains the unmodified AGPLv3 `LICENSE`. Do not ship Talend vendor jars or publish to npm.
 
 ### Local native gate
 
@@ -102,10 +94,23 @@ This POSIX gate uses `build.sh`, not the source installer. Set `STUDIO` to the i
   mkdir -p build/test-classes
   "$JAVA_HOME/bin/javac" --release 21 -encoding UTF-8 \
     -cp "build/classes:$STUDIO/plugins/*" -d build/test-classes \
-    test/dev/talend/mcp/JobGraphTest.java
-  "$JAVA_HOME/bin/java" -cp "build/test-classes:build/classes:$STUDIO/plugins/*" \
-    dev.talend.mcp.JobGraphTest
+    test/dev/talend/mcp/*Test.java
+  fixtures=$(mktemp -d "$PWD/build/native-gate.XXXXXX")
+  run_test() {
+    class=$1
+    shift
+    "$JAVA_HOME/bin/java" -cp "build/test-classes:build/classes:$STUDIO/plugins/*" \
+      "dev.talend.mcp.$class" "$@"
+  }
+  run_test JobGraphTest
+  run_test ApplyJobGraphTest "$fixtures/apply"
+  run_test OpenSparkEditorTest
+  run_test SparkJobletGraphTest "$fixtures/joblet"
+  run_test SparkBatchGraphTest "$fixtures/graph"
+  run_test SparkBatchSaveTest "$fixtures/save" "$fixtures/graph"
+  run_test SparkCodeWireTest
+  run_test StudioRoutineTest
 )
 ```
 
-Record the build and test output for the release. `JobGraphTest` exercises native model planning and guards without launching Studio or touching a live repository.
+Record the build and test output for the release. The second argument to `SparkBatchSaveTest` is required for planner-to-save coverage: it points to the fixture output from `SparkBatchGraphTest`. These tests exercise native models and repository guards without launching Studio or touching a live repository.
