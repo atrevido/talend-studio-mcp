@@ -74,6 +74,10 @@ public final class SparkBatchSaveTest {
 
     public static void main(String[] args) throws Exception {
         var root = Path.of(args[0]);
+        if (args.length == 2 && "--split-only".equals(args[1])) {
+            splitLookupRecovery(root);
+            return;
+        }
         refuses(() -> EditJobGraph.parse(payload(INSERT + "," + REPLACE, null)), "one at a time");
         refuses(() -> EditJobGraph.parse(payload(INSERT + ",{\"op\":\"moveNode\"}", null)), "one at a time");
         var binary = initial(false);
@@ -86,6 +90,7 @@ public final class SparkBatchSaveTest {
         success(new Fixture(root.resolve("remote"), true, true));
         detachRecovery(root.resolve("detach-recovery"));
         resourceSetRecovery(root.resolve("resource-set-recovery"));
+        splitLookupRecovery(root.resolve("split-lookup"));
 
         var stale = new Fixture(root.resolve("stale"), false, false);
         stale.replacePersistedX(99);
@@ -253,6 +258,49 @@ public final class SparkBatchSaveTest {
             }
         }
         System.out.println("PASS: verified property/design detach; no unlock for changed stamp, graph, identity, or stale reload");
+    }
+
+    private static void splitLookupRecovery(Path root) throws Exception {
+        for (String mode : List.of("same", "distinct", "stamp", "identity", "graph", "disk",
+                "repeated", "stale", "alias", "reload-graph", "reload-stamp", "same-stamp-loss",
+                "no-native-transfer", "original-drift", "unlock-throws", "lookup-unloads-fresh")) {
+            var fixture = new Fixture(root.resolve(mode), true, false);
+            fixture.saveFault = mode.equals("no-native-transfer") ? SaveFault.DETACH_PROPERTY : SaveFault.RESOURCE_SET_NATIVE_TRANSFER;
+            fixture.splitLookup = mode;
+            var result = fixture.apply(fixture.pin());
+            boolean ok = List.of("same", "distinct", "lookup-unloads-fresh").contains(mode);
+            boolean unlockThrows = mode.equals("unlock-throws");
+            boolean reload = ok || unlockThrows || List.of("repeated", "stale", "alias", "reload-graph", "reload-stamp", "same-stamp-loss").contains(mode);
+            equal(result.get("ok"), ok);
+            equal(result.get("applied"), ok ? true : "unknown");
+            equal(result.get("stage"), ok ? null : unlockThrows ? "releaseLock" : "verifyDetached");
+            equal(result.get("lockRelease"), ok ? "verified" : "unverified");
+            equal(result.get("lookupObject"), mode.startsWith("same") ? "same" : "distinct");
+            equal(result.get("attachmentReason"), mode.equals("no-native-transfer") ? "properties-resource-missing" : "resource-set-mismatch");
+            equal(result.get("substage"), switch (mode) {
+                case "same", "distinct", "unlock-throws", "lookup-unloads-fresh" -> "release-verify";
+                case "identity", "no-native-transfer" -> "resolve-visible";
+                case "original-drift" -> "original-handles";
+                case "stamp" -> "acquired-stamp";
+                case "graph" -> "expected-live-graph";
+                case "disk" -> "independent-disk";
+                default -> "reload-verify";
+            });
+            equal(fixture.effects, ok ? List.of("lock", "save", "reload", "unlock", "reload")
+                : unlockThrows ? List.of("lock", "save", "reload", "unlock")
+                : reload ? List.of("lock", "save", "reload") : List.of("lock", "save"));
+            if (mode.equals("no-native-transfer")) equal(result.get("error"), "resource-set-mismatch");
+            if (mode.equals("original-drift")) equal(result.get("error"), "live Spark Batch graph changed during detachment");
+            if (unlockThrows) {
+                equal(Json.map(result.get("lockReleaseFailure")).get("reason"), "IllegalStateException");
+                equal(fixture.factory.getStatus(fixture.item()), LOCK_BY_USER);
+            }
+            equal(fixture.unloadedFreshOnLookup, mode.equals("lookup-unloads-fresh"));
+            equal(fixture.unloadedSplitResources, reload && !List.of("stale", "alias").contains(mode));
+            equal(fixture.readPersisted().getNode().size(), 3);
+            fixture.checkBackup(result);
+        }
+        System.out.println("PASS: same/distinct repeated split lookup and bounded reload refusal matrix");
     }
 
     private static void resourceSetRecovery(Path root) throws Exception {
@@ -434,6 +482,27 @@ public final class SparkBatchSaveTest {
         desired.forEach((id, text) -> EditJobGraph.parameter(node(expected, id).getElementParameter(), "CODE").setValue(text));
         equal(SparkBatchSave.sameDesign(expected, fixture.readPersisted()), true);
         equal(SparkBatchSave.sameDesign(expected, fixture.item().getProcess()), true);
+        for (String mode : List.of("same", "distinct")) {
+            var split = new Fixture(root.resolve("seven-split-" + mode), true, true, before);
+            split.saveFault = SaveFault.RESOURCE_SET_NATIVE_TRANSFER;
+            split.splitLookup = mode;
+            String splitPin = modelRevision(split.item());
+            var result = split.run(confirm(request, splitPin), nativePlan);
+            equal(result.get("ok"), true);
+            equal(result.get("applied"), true);
+            equal(result.get("lockRelease"), "verified");
+            equal(result.get("previousRevision"), splitPin);
+            equal(result.get("revision"), modelRevision(split.item()));
+            equal(result.get("revision").equals(splitPin), false);
+            equal(result.toString().contains(fragment.strip()), false);
+            equal(result.get("substage"), "release-verify");
+            equal(result.get("lookupObject"), mode);
+            equal(result.get("changes"), preview.get("changes"));
+            equal(split.effects, List.of("lock", "save", "reload", "unlock", "reload"));
+            equal(SparkBatchSave.sameDesign(expected, split.readPersisted()), true);
+            equal(SparkBatchSave.sameDesign(expected, split.item().getProcess()), true);
+            split.checkBackup(result);
+        }
         var mismatch = new Fixture(root.resolve("plan-moved-node"), true, true, before);
         var badPlan = mismatch.run(confirm(request, modelRevision(mismatch.item())), (process, op) -> {
             var real = nativePlan.plan(process, op);
@@ -457,8 +526,12 @@ public final class SparkBatchSaveTest {
         var corruption = new Fixture(root.resolve("corrupted"), true, true, before);
         corruption.corruptCodeNode = "tJava_7";
         var bad = corruption.run(confirm(request, modelRevision(corruption.item())), nativePlan);
+        equal(bad.get("ok"), false);
         equal(bad.get("applied"), "unknown");
         equal(bad.get("stage"), "verifyPersisted");
+        equal(bad.get("lockRelease"), "verified");
+        equal(bad.containsKey("revision"), false);
+        equal(bad.toString().contains(fragment.strip()), false);
         equal(corruption.effects, List.of("lock", "save", "reload", "unlock", "reload"));
         equal(code(node(corruption.readPersisted(), "tJava_7")), "// synthetic undesired write");
         corruption.checkBackup(bad);
@@ -804,6 +877,9 @@ public final class SparkBatchSaveTest {
         String corruptJavaFlag;
         String flagToCorrupt;
         SaveFault saveFault = SaveFault.NONE;
+        String splitLookup;
+        boolean unloadedSplitResources;
+        boolean unloadedFreshOnLookup;
         ERepositoryStatus freeStatus = DEFAULT;
         boolean editorOpen, lockRefused, throwDuringLock, driftBeforeSave, driftAfterBackup, throwBeforeSave, throwAfterSave,
             corruptLayout, corruptScreenshot, staleViewAfterReload, ignoreUnlock, unexpectedReleaseStatus;
@@ -834,6 +910,14 @@ public final class SparkBatchSaveTest {
         Object call(String method, Object[] args) throws Exception {
             return switch (method) {
                 case "getLastVersion" -> {
+                    if ("original-drift".equals(splitLookup) && effects.contains("save")) {
+                        ((NodeType) lockedOriginal.getProcess().getNode().getFirst()).setPosX(99);
+                    }
+                    if ("lookup-unloads-fresh".equals(splitLookup) && effects.contains("reload") && !unloadedFreshOnLookup) {
+                        unloadVisibleResources();
+                        visible = property(readPersisted());
+                        unloadedFreshOnLookup = true;
+                    }
                     if (driftBeforeSave && item().getProcess().getNode().size() == 3 && !effects.contains("reload")) {
                         driftBeforeSave = false;
                         replacePersistedX(99);
@@ -928,6 +1012,9 @@ public final class SparkBatchSaveTest {
                             prior.getProperty().eResource().getContents().remove(prior.getProperty());
                         }
                     }
+                    if ("no-native-transfer".equals(splitLookup)) {
+                        resource(resources(), designPath).getContents().add(item().getProcess());
+                    }
                     if (saveFault.name().startsWith("RESOURCE_SET_")) {
                         var prior = item();
                         Resource props = prior.getProperty().eResource();
@@ -945,7 +1032,15 @@ public final class SparkBatchSaveTest {
                             if (saveFault == SaveFault.RESOURCE_SET_TRANSFER_WRONG_STAMP) time = new Date(time.getTime() + 1000);
                             if (saveFault == SaveFault.RESOURCE_SET_TRANSFER_WRONG_GRAPH) replacePersistedX(99);
                         }
-                        visible = property(readPersisted());
+                        boolean same = splitLookup != null && splitLookup.startsWith("same");
+                        visible = same ? prior.getProperty() : property(readPersisted());
+                        if (splitLookup != null && !same) {
+                            resource(resources(), designPath).getContents().add(item().getProcess());
+                            if (splitLookup.equals("identity")) visible.setLabel("Different");
+                            if (splitLookup.equals("stamp")) time = new Date(time.getTime() + 1000);
+                            if (splitLookup.equals("graph")) ((NodeType) item().getProcess().getNode().getFirst()).setPosX(99);
+                            if (splitLookup.equals("disk")) replacePersistedX(99);
+                        }
                     }
                     if (saveFault == SaveFault.REBOUND_PROPERTY) item().setProperty(PROPS.createProperty());
                     if (saveFault == SaveFault.REBOUND_DESIGN) item().setProcess(EMF.createProcessType());
@@ -957,15 +1052,37 @@ public final class SparkBatchSaveTest {
                 }
                 case "reload" -> {
                     effects.add("reload");
+                    if ("stale".equals(splitLookup)) yield visible;
+                    var previousDesign = item().getProcess();
                     if (saveFault == SaveFault.DETACH_STALE_RELOAD) yield visible;
                     if (saveFault == SaveFault.DETACH_STAMP_DRIFT_ON_RELOAD) time = new Date(time.getTime() + 1000);
+                    if (splitLookup != null && !"alias".equals(splitLookup) && !unloadedSplitResources) {
+                        unloadVisibleResources();
+                        unloadedSplitResources = true;
+                    }
                     visible = property(readPersisted());
+                    if ("alias".equals(splitLookup)) {
+                        var target = item().getProcess().eResource();
+                        target.getContents().clear();
+                        target.getContents().add(previousDesign);
+                        item().setProcess(previousDesign);
+                    }
+                    if ("reload-graph".equals(splitLookup)) ((NodeType) item().getProcess().getNode().getFirst()).setPosX(99);
+                    if ("reload-stamp".equals(splitLookup)) time = new Date(time.getTime() + 1000);
+                    if ("same-stamp-loss".equals(splitLookup)) time = null;
+                    if ("repeated".equals(splitLookup)) {
+                        Property attached = visible;
+                        visible = property(readPersisted());
+                        resource(resources(), designPath).getContents().add(item().getProcess());
+                        yield attached;
+                    }
                     yield visible;
                 }
                 case "unlock" -> {
                     effects.add("unlock");
                     equal(args[0], item());
                     equal(args[0] == lockedOriginal, false);
+                    if ("unlock-throws".equals(splitLookup)) throw new IllegalStateException("private synthetic provider error");
                     if (!ignoreUnlock) {
                         time = null;
                         if (unexpectedReleaseStatus) freeStatus = ERepositoryStatus.WARN;
@@ -976,6 +1093,24 @@ public final class SparkBatchSaveTest {
                 }
                 default -> throw new AssertionError(method);
             };
+        }
+
+        private void unloadVisibleResources() {
+            Property prior = visible;
+            var priorItem = item();
+            var process = priorItem.getProcess();
+            // In-memory fixtures must be marked loaded for Resource.unload to invalidate them.
+            var properties = (FixtureResource) prior.eResource();
+            var design = (FixtureResource) process.eResource();
+            properties.markLoaded();
+            design.markLoaded();
+            equal(properties.isLoaded() && design.isLoaded(), true);
+            properties.unload();
+            design.unload();
+            equal(properties.isLoaded() || design.isLoaded(), false);
+            equal(properties.getContents().isEmpty() && design.getContents().isEmpty(), true);
+            equal(prior.eResource() == null && priorItem.eResource() == null && process.eResource() == null, true);
+            equal(prior.eIsProxy() && priorItem.eIsProxy() && process.eIsProxy(), true);
         }
 
         private Property property(ProcessType process) {
@@ -1065,8 +1200,13 @@ public final class SparkBatchSaveTest {
         resources.getPackageRegistry().put(PropertiesPackage.eNS_URI, PropertiesPackage.eINSTANCE);
         resources.getPackageRegistry().put(MapRedPropertiesPackage.eNS_URI, MapRedPropertiesPackage.eINSTANCE);
         resources.getPackageRegistry().put(MapperPackage.eNS_URI, MapperPackage.eINSTANCE);
-        resources.getResourceFactoryRegistry().getExtensionToFactoryMap().put("*", (Resource.Factory) TalendXMIResource::new);
+        resources.getResourceFactoryRegistry().getExtensionToFactoryMap().put("*", (Resource.Factory) FixtureResource::new);
         return resources;
+    }
+
+    private static final class FixtureResource extends TalendXMIResource {
+        FixtureResource(URI uri) { super(uri); }
+        void markLoaded() { setLoaded(true); }
     }
 
     private static Resource resource(ResourceSetImpl resources, Path file) {

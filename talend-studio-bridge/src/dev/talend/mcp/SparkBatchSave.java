@@ -122,7 +122,7 @@ final class SparkBatchSave {
                 && design.eResource() == graph && props.getResourceSet() == resources && graph.getResourceSet() == resources;
         }
 
-        void verifyDetach(MapReduceProcessItem item, Identity pinned, ProcessType expected) {
+        boolean verifyDetach(MapReduceProcessItem item, Identity pinned, ProcessType expected) {
             // Read the original handles without resolving them or treating a replacement as evidence.
             var state = item.eGet(PropertiesPackage.Literals.ITEM__STATE, false);
             require(sameObjects(item), "post-save-model-handles-changed");
@@ -146,6 +146,7 @@ final class SparkBatchSave {
             if (design.eResource() != null || !design.eIsProxy()) {
                 require(sameDesign(expected, design), "live Spark Batch graph changed during detachment");
             }
+            return nativeGraphTransfer;
         }
 
         private boolean retained(Resource actual, Resource prior) {
@@ -244,6 +245,9 @@ final class SparkBatchSave {
         Delta delta = null;
         boolean rollbackUnverified = false;
         String attachmentReason = null;
+        String substage = null;
+        String lookupObject = null;
+        Readback splitReadback = null;
         MapReduceProcessItem releaseItem = item;
         String stage = "verifyBaseline";
         String error = null;
@@ -279,12 +283,52 @@ final class SparkBatchSave {
             if (attachmentReason != null) {
                 releaseItem = null;
                 stage = "verifyDetached";
-                handles.verifyDetach(item, identity, expected);
+                substage = "original-handles";
+                boolean transferred = handles.verifyDetach(item, identity, expected);
+                substage = "resolve-visible";
                 closed(identity.id);
-                MapReduceProcessItem fresh = resolve(project, identity.id, identity);
-                require(fresh != item && holdsLock(fresh, acquired), "original Spark Batch lock could not be proven on the fresh target");
+                var view = lookup(project, identity.id);
+                Property visibleProperty = view.getProperty();
+                if (visibleProperty != null && visibleProperty.getItem() != null) {
+                    lookupObject = visibleProperty.getItem() == item ? "same" : "distinct";
+                }
+                MapReduceProcessItem fresh = checkedItem(project, visibleProperty);
+                require(fresh.getProperty() == visibleProperty, "visible Spark Batch property does not match the item");
+                boolean split = transferred && splitResources(fresh);
+                verifyView(view, identity.id, identity, identity(fresh, split));
+                substage = "acquired-stamp";
+                require((split || fresh != item) && holdsLock(fresh, acquired),
+                    "original Spark Batch lock could not be proven on the fresh target");
+                substage = "expected-live-graph";
                 require(sameDesign(expected, fresh.getProcess()), "fresh detached Spark Batch graph does not match the plan");
+                substage = "independent-disk";
                 verifyDisk(fresh, expected);
+                if (split) {
+                    // A second split is eligible only after proving the actual native transfer again.
+                    substage = "original-handles";
+                    require(handles.verifyDetach(item, identity, expected), "original Spark Batch transfer changed");
+                    verifyPinnedIdentity(identity, identity(item, true));
+                    substage = "acquired-stamp";
+                    require(holdsLock(item, acquired), "original Spark Batch lock changed before reload");
+                    closed(identity.id);
+                    verifyPinnedIdentity(identity, identity(fresh, true));
+                    require(holdsLock(fresh, acquired), "visible Spark Batch lock changed before reload");
+                    var candidateDesign = fresh.getProcess();
+                    substage = "expected-live-graph";
+                    require(sameDesign(expected, candidateDesign), "visible Spark Batch graph changed before reload");
+                    substage = "independent-disk";
+                    verifyDisk(fresh, expected);
+                    substage = "reload-verify";
+                    require(project.getTechnicalLabel().equals(activeProject.get()), "Spark Batch edit project changed");
+                    closed(identity.id);
+                    require(fresh.getProperty() == visibleProperty && visibleProperty.getItem() == fresh
+                        && splitResources(item) && splitResources(fresh), "split Spark Batch reload target changed");
+                    var property = factory.reload(visibleProperty);
+                    splitReadback = readReloaded(project, identity, property, current -> current != item && current != fresh
+                        && current.getProperty() != handles.property && current.getProperty() != visibleProperty
+                        && current.getProcess() != handles.design && current.getProcess() != candidateDesign,
+                        current -> holdsLock(current, acquired), expected);
+                }
                 releaseItem = fresh;
             } else {
                 boolean stableAttachment = handles.stableAttachment(item);
@@ -310,8 +354,10 @@ final class SparkBatchSave {
         // Even if save threw, don't unlock using the possibly dirty/stale writable model.
         // Reload and confirm the exact current lock before the one native release attempt.
         boolean detached = attachmentReason != null;
+        if (detached && releaseItem != null) substage = "release-verify";
         Release release = releaseItem == null ? new Release(null, null, error)
-            : release(project, identity, releaseItem, acquired, detached ? expected : null);
+            : release(project, identity, releaseItem, acquired, detached ? expected : null, splitReadback);
+        if (detached && releaseItem != null && release.locked == null) substage = "reload-verify";
         try {
             if (error == null) {
                 stage = detached ? "verifyDetachedRepository" : "verifyRepository";
@@ -327,6 +373,8 @@ final class SparkBatchSave {
             error = diagnostic(problem);
         }
         String attachment = detached ? ",\"attachmentReason\":" + quote(attachmentReason) : "";
+        if (substage != null) attachment += ",\"substage\":" + quote(substage);
+        if (lookupObject != null) attachment += ",\"lookupObject\":" + quote(lookupObject);
         if (error != null) {
             return failure(attempt.saveCalled || rollbackUnverified, stage, error, releaseField(release.error), receipt + attempt.backupField()
                 + attachment + (rollbackUnverified ? ",\"rollback\":\"unverified\"" : ""));
@@ -391,14 +439,29 @@ final class SparkBatchSave {
     private void closed(String id) { require(!editorOpen.test(id), "Spark Batch editor is open; close it first"); }
 
     private MapReduceProcessItem resolve(Project project, String id, Identity pinned) throws Exception {
+        return resolve(project, id, pinned, false);
+    }
+
+    private MapReduceProcessItem resolve(Project project, String id, Identity pinned, boolean requireBacklink) throws Exception {
+        var result = lookup(project, id);
+        Property property = result.getProperty();
+        MapReduceProcessItem item = checkedItem(project, property);
+        require(!requireBacklink || item.getProperty() == property && property.getItem() == item,
+            "visible Spark Batch property does not match the item");
+        verifyView(result, id, pinned, identity(item));
+        return item;
+    }
+
+    private org.talend.core.model.repository.IRepositoryViewObject lookup(Project project, String id) throws Exception {
         require(project.getTechnicalLabel().equals(activeProject.get()), "Spark Batch edit project changed");
         var result = factory.getLastVersion(project, id);
         require(result != null && !result.isDeleted() && id.equals(result.getId()), "active Spark Batch Job not found by exact ID");
-        MapReduceProcessItem item = checkedItem(project, result.getProperty());
-        Identity actual = identity(item);
+        return result;
+    }
+
+    private static void verifyView(org.talend.core.model.repository.IRepositoryViewObject result, String id, Identity pinned, Identity actual) {
         require(id.equals(actual.id) && actual.version.equals(result.getVersion()) && actual.label.equals(result.getLabel())
             && (pinned == null || pinned.equals(actual)), "Spark Batch repository identity changed");
-        return item;
     }
 
     private MapReduceProcessItem checkedItem(Project project, Property property) {
@@ -416,6 +479,17 @@ final class SparkBatchSave {
     }
 
     private static Identity identity(MapReduceProcessItem item) {
+        return identity(item, false);
+    }
+
+    private static boolean splitResources(MapReduceProcessItem item) {
+        Resource props = item.getProperty().eResource();
+        Resource design = designResource(item);
+        return props != null && design != null && props.getResourceSet() != null
+            && design.getResourceSet() != null && props.getResourceSet() != design.getResourceSet();
+    }
+
+    private static Identity identity(MapReduceProcessItem item, boolean allowSplit) {
         var property = item.getProperty();
         require(property != null, "property-missing");
         var props = property.eResource();
@@ -426,7 +500,7 @@ final class SparkBatchSave {
         require(props != design, "properties-design-resource-alias");
         require(props.getResourceSet() != null, "properties-resource-set-missing");
         require(design.getResourceSet() != null, "design-resource-set-missing");
-        require(props.getResourceSet() == design.getResourceSet(), "resource-set-mismatch");
+        require(allowSplit || props.getResourceSet() == design.getResourceSet(), "resource-set-mismatch");
         require(props.getURI() != null, "properties-uri-missing");
         require(design.getURI() != null, "design-uri-missing");
         require(property.getId() != null, "property-id-missing");
@@ -496,10 +570,11 @@ final class SparkBatchSave {
 
     private record Release(Readback locked, Readback released, String error) {}
 
-    private Release release(Project project, Identity pinned, MapReduceProcessItem prior, LockStamp acquired, ProcessType expected) {
+    private Release release(Project project, Identity pinned, MapReduceProcessItem prior, LockStamp acquired,
+            ProcessType expected, Readback alreadyReloaded) {
         Readback readback = null;
         try {
-            readback = reread(project, pinned, prior, item -> holdsLock(item, acquired));
+            readback = alreadyReloaded != null ? alreadyReloaded : reread(project, pinned, prior, item -> holdsLock(item, acquired));
             if (expected != null) {
                 require(sameDesign(expected, readback.design) && sameDesign(expected, readback.item.getProcess()),
                     "reloaded detached Spark Batch graph does not match the plan");
@@ -522,15 +597,25 @@ final class SparkBatchSave {
         Property before = prior.getProperty();
         verifyPinnedIdentity(pinned, identity(prior));
         Property property = factory.reload(before);
+        require(property != before, "native repository reload did not return an independently attached Spark Batch design");
+        return readReloaded(project, pinned, property, current -> current != prior, lockCondition, null);
+    }
+
+    private Readback readReloaded(Project project, Identity pinned, Property property,
+            Predicate<MapReduceProcessItem> independent, Predicate<MapReduceProcessItem> lockCondition,
+            ProcessType expected) throws Exception {
         MapReduceProcessItem fresh = checkedItem(project, property);
-        require(property != before && fresh != prior && pinned.equals(identity(fresh)),
+        require((expected == null || fresh.getProperty() == property) && independent.test(fresh) && pinned.equals(identity(fresh)),
             "native repository reload did not return an independently attached Spark Batch design");
         require(lockCondition.test(fresh), "reloaded Spark Batch lock status could not be verified");
         // A visible lookup may unload the freshly read EMF objects; sample before doing it.
         ProcessType design = copy(fresh.getProcess());
         String revision = modelRevision(fresh);
+        require(expected == null || sameDesign(expected, design), "reloaded detached Spark Batch graph does not match the plan");
         verifyDisk(fresh, design);
-        MapReduceProcessItem visible = resolve(project, pinned.id, pinned);
+        if (expected != null) closed(pinned.id);
+        MapReduceProcessItem visible = resolve(project, pinned.id, pinned, expected != null);
+        require(expected == null || independent.test(visible), "visible Spark Batch repository model aliases an earlier handle");
         require(lockCondition.test(visible), "visible Spark Batch lock status could not be verified");
         require(revision != null && revision.equals(modelRevision(visible)) && sameDesign(design, visible.getProcess()),
             "the visible Spark Batch repository model disagrees with native reload");

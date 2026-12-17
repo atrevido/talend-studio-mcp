@@ -647,7 +647,8 @@ test('Spark Java CODE preview and apply preserve seven UTF-8/CRLF updates over 5
   for (const apply of [false, true]) {
     const args = codeSpec(codeOp, apply);
     const stub = await sparkBridge(t, codeChange, codeAfter, { baseline: codeBefore,
-      receipt: apply ? { backupId: sparkCodeBackup, attachmentReason: 'resource-set-mismatch' } : {},
+      receipt: apply ? { backupId: sparkCodeBackup, attachmentReason: 'resource-set-mismatch',
+        substage: 'release-verify', lookupObject: 'distinct' } : {},
     });
     const result = await edit(stub.config, args);
     assert.equal(result.ok, true, result.error);
@@ -657,6 +658,8 @@ test('Spark Java CODE preview and apply preserve seven UTF-8/CRLF updates over 5
       assert.equal(result.graphVerified, true);
       assert.equal(result.backupId, sparkCodeBackup);
       assert.equal(result.attachmentReason, 'resource-set-mismatch');
+      assert.equal(result.substage, 'release-verify');
+      assert.equal(result.lookupObject, 'distinct');
       assert.equal(stub.calls[0], `dump ${sparkItem}`);
       assert.equal(stub.calls[2], `dump ${sparkItem}`);
     }
@@ -757,6 +760,30 @@ test('Spark Java CODE sanitizes adverse receipts and rejects collateral readback
       [false, true, false, 'readback', sparkCodeBackup]);
     assert.doesNotMatch(JSON.stringify(result), /CODENOTE_/);
     assert.equal(stub.calls.length, 3);
+  }
+});
+
+test('Spark Java CODE preserves only enumerated split lookup diagnostics without retry', async (t) => {
+  const edit = toolMap.get('gui_edit_job_graph').handler;
+  const receipt = { ok: false, applied: 'unknown', stage: 'verifyDetached', lockRelease: 'unverified',
+    backupId: sparkCodeBackup, error: 'resource-set-mismatch', attachmentReason: 'resource-set-mismatch' };
+  for (const [substage, lookupObject, expected] of [
+    ['resolve-visible', 'same', ['resolve-visible', 'same']],
+    ['independent-disk', 'distinct', ['independent-disk', 'distinct']],
+    ['ECHO_TEST_CODE();', ['same'], [undefined, undefined]],
+    ['reload-verify\n', 'distinct\n', [undefined, undefined]],
+  ]) {
+    const stub = await sparkBridge(t, codeChange, codeAfter, { baseline: codeBefore, receipt: {
+      ...receipt, substage, lookupObject, source: 'ECHO_TEST_CODE();',
+    } });
+    const result = await edit(stub.config, codeSpec());
+    assert.deepEqual([result.substage, result.lookupObject], expected);
+    assert.deepEqual([result.ok, result.applied, result.backupId, result.reason, result.attachmentReason],
+      [false, 'unknown', sparkCodeBackup, 'resource-set-mismatch', 'resource-set-mismatch']);
+    assert.doesNotMatch(JSON.stringify(result), /ECHO_TEST_CODE|CODENOTE_/);
+    assert.equal(stub.calls.length, 2);
+    assert.equal(stub.calls[0], `dump ${sparkItem}`);
+    assert.equal(hash(stub.calls[1]), hash(codeLine(codeSpec())));
   }
 });
 
